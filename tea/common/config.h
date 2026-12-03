@@ -157,6 +157,7 @@ struct SamovarConfig {
 
   BackoffInfo metadata_backoff;
   BackoffInfo sync_backoff;
+  bool use_metadata_stream = false;
 
   SplitType split_type = SplitType::kOffsets;
   BalancerType balancer_type = BalancerType::kOneQueue;

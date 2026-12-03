@@ -1,5 +1,8 @@
 #include "tea/samovar/network_layer/redis_client.h"
 
+#include <poll.h>
+
+#include <cerrno>
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -46,17 +49,16 @@ RedisReply::RedisReply(redisContext* context, const std::vector<std::string>& ar
 RedisClient::RedisClient(const std::vector<Endpoint>& endpoints, std::chrono::milliseconds request_timeout,
                          std::chrono::milliseconds connection_timeout)
     : redis_context_(nullptr, redisFree), request_timeout_(request_timeout), connection_timeout_(connection_timeout) {
-  std::optional<Endpoint> chosen_checkpoint_;
   for (size_t i = 0; i < endpoints.size(); ++i) {
     if (!TryConnect(endpoints[i])) {
       TEA_LOG("Non available redis host " + endpoints[i].host + ":" + std::to_string(endpoints[i].port));
     } else {
-      chosen_checkpoint_ = endpoints[i];
+      endpoint_ = endpoints[i];
       TEA_LOG("Redis to processing - " + endpoints[i].host + ":" + std::to_string(endpoints[i].port));
       break;
     }
   }
-  if (!chosen_checkpoint_) {
+  if (!endpoint_) {
     throw std::runtime_error("No available server redis");
   }
 }
@@ -74,6 +76,52 @@ RedisReply RedisClient::SendRequest(const std::vector<std::string>& argv) {
     ++error_count_;
   }
   return rsp;
+}
+
+std::unique_ptr<RedisClient> RedisClient::MakeBlockingClient() const {
+  return std::make_unique<RedisClient>(std::vector{*endpoint_}, request_timeout_, connection_timeout_);
+}
+
+RedisReply RedisClient::ReadStream(const std::string& key, const CancelToken& cancel_token) {
+  constexpr int kBlockMs = 5000;
+  constexpr int kCancelPollMs = 25;
+  if (cancel_token.IsCancelled()) {
+    throw std::runtime_error("Samovar: query cancelled while waiting for metadata");
+  }
+
+  ++requests_count_;
+  ScopedTimerTicks timer(sum_time_response_);
+  if (redisAppendCommand(redis_context_.get(), "XREAD COUNT 1 BLOCK %d STREAMS %b 0-0",
+                         kBlockMs, key.data(), key.size()) != REDIS_OK) {
+    throw std::runtime_error("Can not send XREAD: " + GetErrorMessage());
+  }
+  int write_done = 0;
+  while (!write_done) {
+    if (redisBufferWrite(redis_context_.get(), &write_done) != REDIS_OK) {
+      throw std::runtime_error("Can not write XREAD: " + GetErrorMessage());
+    }
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(kBlockMs + 1000) + request_timeout_;
+  pollfd descriptor{redis_context_->fd, POLLIN, 0};
+  while (!cancel_token.IsCancelled()) {
+    const int ready = poll(&descriptor, 1, kCancelPollMs);
+    if (ready > 0) {
+      void* reply = nullptr;
+      if (redisGetReply(redis_context_.get(), &reply) != REDIS_OK) {
+        throw std::runtime_error("Can not read XREAD: " + GetErrorMessage());
+      }
+      return RedisReply(static_cast<redisReply*>(reply));
+    }
+    if (ready < 0 && errno != EINTR) {
+      throw std::runtime_error("Can not poll Redis for XREAD");
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      throw std::runtime_error("Redis did not reply before the XREAD deadline");
+    }
+  }
+  throw std::runtime_error("Samovar: query cancelled while waiting for metadata");
 }
 
 SamovarRedisClient::SamovarRedisClient(const std::vector<Endpoint>& endpoints,
@@ -176,6 +224,49 @@ std::optional<std::string> SamovarRedisClient::GetCell(const std::string& cell_n
   return std::string(reply_repr->str, reply_repr->len);
 }
 
+void SamovarRedisClient::SetStreamCell(const std::string& cell_name, const std::string& message,
+                                       std::chrono::seconds ttl) {
+  static constexpr auto kPublish =
+      "redis.call('XADD',KEYS[1],'MAXLEN','=',1,'*','data',ARGV[1]); "
+      "return redis.call('EXPIRE',KEYS[1],ARGV[2])";
+  auto reply = underground_client_->SendRequest(
+      {"EVAL", kPublish, "1", cell_name, message, std::to_string(ttl.count())}).Get();
+  if (ErrorOnMessage(reply) || reply->type != REDIS_REPLY_INTEGER || reply->integer != 1) {
+    throw std::runtime_error("Can not publish metadata stream " + cell_name);
+  }
+}
+
+std::optional<std::string> SamovarRedisClient::ReadStreamCell(const std::string& cell_name,
+                                                              const CancelToken& cancel_token) {
+  if (!stream_client_) {
+    stream_client_ = underground_client_->MakeBlockingClient();
+  }
+
+  try {
+    auto reply = stream_client_->ReadStream(cell_name, cancel_token).Get();
+    if (reply && reply->type == REDIS_REPLY_NIL) {
+      return std::nullopt;
+    }
+    const auto element_at = [](redisReply* array, size_t index) {
+      return array && array->type == REDIS_REPLY_ARRAY && array->elements > index ? array->element[index] : nullptr;
+    };
+    auto* entry = element_at(element_at(element_at(reply.get(), 0), 1), 0);
+    auto* value = element_at(element_at(entry, 1), 1);
+    if (!value || value->type != REDIS_REPLY_STRING) {
+      throw std::runtime_error("Invalid XREAD response for metadata stream " + cell_name);
+    }
+    return std::string(value->str, value->len);
+  } catch (...) {
+    stream_request_count_ += stream_client_->GetRequestCount();
+    stream_response_time_ += stream_client_->GetTotalResponseDurationTicks();
+    if (!cancel_token.IsCancelled()) {
+      ++stream_error_count_;
+    }
+    stream_client_.reset();
+    throw;
+  }
+}
+
 void SamovarRedisClient::SetNumericCell(const std::string& cell_name, int value, std::chrono::seconds ttl) {
   std::string message = std::to_string(value);
   SetCell(cell_name, message, ttl);
@@ -254,12 +345,19 @@ bool SamovarRedisClient::ErrorOnMessage(std::shared_ptr<redisReply> reply) const
 }
 
 DurationTicks SamovarRedisClient::GetTotalResponseDurationTicks() const {
-  return underground_client_->GetTotalResponseDurationTicks();
+  return underground_client_->GetTotalResponseDurationTicks() + stream_response_time_ +
+         (stream_client_ ? stream_client_->GetTotalResponseDurationTicks() : 0);
 }
 
-int64_t SamovarRedisClient::GetRequestCount() const { return underground_client_->GetRequestCount(); }
+int64_t SamovarRedisClient::GetRequestCount() const {
+  return underground_client_->GetRequestCount() + stream_request_count_ +
+         (stream_client_ ? stream_client_->GetRequestCount() : 0);
+}
 
-int64_t SamovarRedisClient::GetErrorsCount() const { return underground_client_->GetErrorCount(); }
+int64_t SamovarRedisClient::GetErrorsCount() const {
+  return underground_client_->GetErrorCount() + stream_error_count_ +
+         (stream_client_ ? stream_client_->GetErrorCount() : 0);
+}
 
 std::vector<std::string> SamovarRedisClient::GetAllKeys() {
   auto reply = underground_client_->SendRequest({"KEYS", "*"});

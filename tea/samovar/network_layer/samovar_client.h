@@ -42,6 +42,10 @@ class ISamovarClient {
 
   virtual void SetCell(const std::string& cell_name, const std::string& message, std::chrono::seconds ttl) = 0;
   virtual std::optional<std::string> GetCell(const std::string& cell_name) = 0;
+  virtual void SetStreamCell(const std::string& cell_name, const std::string& message,
+                             std::chrono::seconds ttl) = 0;
+  virtual std::optional<std::string> ReadStreamCell(const std::string& cell_name,
+                                                     const CancelToken& cancel_token) = 0;
 
   virtual void SetNumericCell(const std::string& cell_name, int value, std::chrono::seconds ttl) = 0;
   virtual std::optional<int> GetNumericCell(const std::string& cell_name) = 0;

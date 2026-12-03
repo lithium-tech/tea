@@ -70,7 +70,7 @@ SingleQueueClient::SingleQueueClient(std::shared_ptr<ISamovarClient> client, std
                                      uint64_t max_query_segment_scans, std::shared_ptr<IBackoff> sync_backoff,
                                      std::shared_ptr<IBackoff> metadata_backoff, bool need_sync_on_init,
                                      uint32_t queue_push_batch_size, const std::string& query_total_bytes_read_key,
-                                     uint64_t max_total_s3_bytes_read)
+                                     uint64_t max_total_s3_bytes_read, MetadataWaitOptions metadata_wait)
     : client_(client),
       batcher_(batcher),
       ttl_seconds_(ttl_seconds),
@@ -80,6 +80,7 @@ SingleQueueClient::SingleQueueClient(std::shared_ptr<ISamovarClient> client, std
       metadata_backoff_(metadata_backoff),
       need_sync_on_init_(need_sync_on_init),
       sync_backoff_(sync_backoff),
+      metadata_wait_(metadata_wait),
       segment_count_(segment_count),
       queue_push_batch_size_(queue_push_batch_size),
       query_total_bytes_read_key_(query_total_bytes_read_key),
@@ -162,12 +163,32 @@ const samovar::ScanMetadata& SingleQueueClient::GetPlannedMetadata() {
   }
 
   samovar::ScanMetadata result_metadata;
-  auto response = DoWithRetries<std::string>([&]() { return client_->GetCell(GetMetadataCell()); }, metadata_backoff_,
-                                             "wait_meta_from_coordinator");
+  auto response = WaitForMetadata();
   result_metadata.ParseFromString(response);
 
   cached_result_metadata = std::move(result_metadata);
   return cached_result_metadata.value();
+}
+
+std::string SingleQueueClient::WaitForMetadata() {
+  if (!metadata_wait_.stream_cancel_token) {
+    return DoWithRetries<std::string>([&]() { return client_->GetCell(GetMetadataCell()); }, metadata_backoff_,
+                                       "wait_meta_from_coordinator");
+  }
+  for (unsigned int attempt = 0; attempt < metadata_wait_.stream_max_reads; ++attempt) {
+    if (auto message = client_->ReadStreamCell(GetMetadataCell(), *metadata_wait_.stream_cancel_token)) {
+      return std::move(*message);
+    }
+  }
+  throw std::runtime_error("Samovar: timed out waiting for metadata stream");
+}
+
+void SingleQueueClient::SetMetadata(const std::string& value) {
+  if (metadata_wait_.stream_cancel_token) {
+    client_->SetStreamCell(GetMetadataCell(), value, ttl_seconds_);
+  } else {
+    client_->SetCell(GetMetadataCell(), value, ttl_seconds_);
+  }
 }
 
 const samovar::FileList& SingleQueueClient::GetFileList() {
@@ -188,7 +209,7 @@ void SingleQueueClient::FillCommonInfo(samovar::ScanMetadata&& scan_metadata, sa
 
   compressor->Compress(serialized_file_list);
 
-  client_->SetCell(GetMetadataCell(), serialized_metadata, ttl_seconds_);
+  SetMetadata(serialized_metadata);
   TEA_LOG("Set serialized data at cell " + GetMetadataCell() + " with data size " +
           std::to_string(serialized_metadata.size()));
   client_->SetCell(GetFileListCell(), serialized_file_list, ttl_seconds_);
@@ -287,7 +308,7 @@ void SingleQueueClient::ClearCells() {
       samovar::ScanMetadata new_metadata;
       new_metadata.set_scan_already_finished(true);
 
-      client_->SetCell(GetMetadataCell(), new_metadata.SerializeAsString(), ttl_seconds_);
+      SetMetadata(new_metadata.SerializeAsString());
     } else {
       client_->DeleteCell(cell);
     }
