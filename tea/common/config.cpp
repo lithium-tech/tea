@@ -473,6 +473,7 @@ arrow::Status ReadValues(Source* src, Config* config, std::string_view section_p
   Get(src, section_prefix, "samovar", "split_type", &config->samovar_config.split_type);
 
   Get(src, section_prefix, "samovar", "batch_size", &config->samovar_config.batch_size);
+  Get(src, section_prefix, "samovar", "combine_s3_quota_with_pop", &config->samovar_config.combine_s3_quota_with_pop);
   Get(src, section_prefix, "samovar", "compressor_name", &config->samovar_config.compressor_name);
 
   Get(src, section_prefix, "samovar", "wait_before_processing", &config->samovar_config.wait_before_processing);

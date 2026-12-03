@@ -6,6 +6,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "tea/common/config.h"
 #include "tea/observability/tea_log.h"
@@ -156,6 +157,73 @@ std::vector<std::string> SamovarRedisClient::PopQueue(const std::string& queue_n
   return result;
 }
 
+std::optional<std::string> SamovarRedisClient::PopQueueWithByteBudget(const std::string& queue_name,
+                                                                   const ScanByteBudget& budget) {
+  static constexpr auto kScript = R"lua(
+local total = redis.call('INCRBY', KEYS[2], ARGV[1])
+local limit = ARGV[2]
+local exceeded
+local exact_total
+-- Lua numbers are exact for integers strictly below 2^53. Redis stores all 64 bits.
+if total >= 0 and total < 9007199254740992 then
+  exceeded = total > tonumber(limit)
+  if exceeded then
+    exact_total = redis.call('GET', KEYS[2])
+  end
+else
+  exact_total = redis.call('GET', KEYS[2])
+  exceeded = string.sub(exact_total, 1, 1) == '-' or #exact_total > #limit or
+             (#exact_total == #limit and exact_total > limit)
+end
+if ARGV[3] ~= '' then
+  redis.call('EXPIRE', KEYS[2], ARGV[3])
+end
+if exceeded then
+  return redis.error_reply('S3LIMIT ' .. exact_total)
+end
+return redis.call('RPOP', KEYS[1])
+)lua";
+
+  if (pop_with_byte_budget_sha_.empty()) {
+    auto script = underground_client_->SendRequest({"SCRIPT", "LOAD", kScript}).Get();
+    if (ErrorOnMessage(script) || script->type != REDIS_REPLY_STRING) {
+      throw std::runtime_error("Can not load Samovar byte budget script");
+    }
+    pop_with_byte_budget_sha_.assign(script->str, script->len);
+  }
+
+  auto ttl = ShouldRefreshTTL(budget.key, budget.ttl) ? std::to_string(budget.ttl.count()) : "";
+  std::vector<std::string> command{"EVALSHA", pop_with_byte_budget_sha_, "2", queue_name, budget.key,
+                                   std::to_string(budget.bytes_read), std::to_string(budget.limit), std::move(ttl)};
+  auto reply = underground_client_->SendRequest(command).Get();
+  if (reply && reply->type == REDIS_REPLY_ERROR && std::string_view(reply->str, reply->len).starts_with("NOSCRIPT ")) {
+    command[0] = "EVAL";
+    command[1] = kScript;
+    reply = underground_client_->SendRequest(command).Get();
+  }
+  if (ErrorOnMessage(reply)) {
+    throw std::runtime_error("Can not pop from queue " + queue_name + ": " + underground_client_->GetErrorMessage());
+  }
+  if (reply->type == REDIS_REPLY_NIL) {
+    return std::nullopt;
+  }
+  if (reply->type == REDIS_REPLY_ERROR) {
+    std::string_view error(reply->str, reply->len);
+    constexpr std::string_view kLimitError = "S3LIMIT ";
+    if (error.starts_with(kLimitError)) {
+      throw std::runtime_error("Query exceeds Samovar total bytes read from S3 limit: " +
+                               std::string(error.substr(kLimitError.size())) + " bytes read (limit is " +
+                               std::to_string(budget.limit) +
+                               "). Consider simplifying the query or splitting it into separate queries");
+    }
+    throw std::runtime_error("Can not pop from queue " + queue_name + ": " + std::string(error));
+  }
+  if (reply->type != REDIS_REPLY_STRING) {
+    throw std::runtime_error("Unexpected result type for Samovar byte budget script");
+  }
+  return std::string(reply->str, reply->len);
+}
+
 void SamovarRedisClient::SetCell(const std::string& cell_name, const std::string& message, std::chrono::seconds ttl) {
   auto reply = underground_client_->SendRequest({"SET", cell_name, message, "EX", std::to_string(ttl.count())});
   auto reply_repr = reply.Get();
@@ -228,18 +296,24 @@ int SamovarRedisClient::DecreaseNumericCell(const std::string& cell_name) {
   return reply_repr->integer;
 }
 
-void SamovarRedisClient::UpdateTTL(const std::string& object, std::chrono::seconds ttl) {
+bool SamovarRedisClient::ShouldRefreshTTL(const std::string& object, std::chrono::seconds ttl) {
   std::chrono::seconds current_ts =
       std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch());
   if (object_to_last_update_in_seconds_.contains(object)) {
     const auto& last_update = object_to_last_update_in_seconds_.at(object);
     if (2 * (current_ts - last_update) < ttl) {
-      return;
+      return false;
     }
   }
 
   object_to_last_update_in_seconds_[object] = current_ts;
+  return true;
+}
 
+void SamovarRedisClient::UpdateTTL(const std::string& object, std::chrono::seconds ttl) {
+  if (!ShouldRefreshTTL(object, ttl)) {
+    return;
+  }
   auto ttl_str = std::to_string(ttl.count());
   auto reply = underground_client_->SendRequest({"EXPIRE", object, ttl_str}).Get();
   if (ErrorOnMessage(reply)) {

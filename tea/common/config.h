@@ -161,6 +161,7 @@ struct SamovarConfig {
   SplitType split_type = SplitType::kOffsets;
   BalancerType balancer_type = BalancerType::kOneQueue;
   int batch_size = 1;
+  bool combine_s3_quota_with_pop = false;
   std::string cluster_id;
   std::string compressor_name;
 
