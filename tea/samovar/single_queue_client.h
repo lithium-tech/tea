@@ -27,6 +27,11 @@ enum class SamovarRole {
   kFollower,
 };
 
+struct MetadataWaitOptions {
+  const CancelToken* stream_cancel_token = nullptr;
+  unsigned int stream_max_reads = 0;
+};
+
 class SingleQueueClient {
  public:
   explicit SingleQueueClient(std::shared_ptr<ISamovarClient> client, std::shared_ptr<Batcher> batcher,
@@ -35,7 +40,8 @@ class SingleQueueClient {
                              const std::string& compressor_name, SamovarRole role, uint64_t max_query_segment_scans,
                              std::shared_ptr<IBackoff> sync_backoff, std::shared_ptr<IBackoff> metadata_backoff,
                              bool need_sync_on_init, uint32_t queue_push_batch_size,
-                             const std::string& query_total_bytes_read_key, uint64_t max_total_s3_bytes_read);
+                             const std::string& query_total_bytes_read_key, uint64_t max_total_s3_bytes_read,
+                             MetadataWaitOptions metadata_wait = {});
 
   std::optional<samovar::AnnotatedDataEntry> GetNextDataEntry();
   std::optional<samovar::ManifestList> GetNextManifest();
@@ -67,6 +73,8 @@ class SingleQueueClient {
   std::vector<std::string> AllCells();
 
   void ClearCells();
+  void SetMetadata(const std::string& value);
+  std::string WaitForMetadata();
 
   void OnProcessingEnd();
 
@@ -108,6 +116,7 @@ class SingleQueueClient {
   bool need_sync_on_init_ = false;
   std::shared_ptr<IBackoff> sync_backoff_;
   DurationTicks total_sync_time_ = 0;
+  MetadataWaitOptions metadata_wait_;
 
   bool cleared_ = false;
   int segment_count_ = 0;

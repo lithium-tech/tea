@@ -67,7 +67,10 @@ std::shared_ptr<SingleQueueClient> MakeSamovarDataClient(const SamovarConfig& co
       samovar_data_client_ = std::make_shared<SingleQueueClient>(
           samovar_client, batcher, config.ttl_seconds, queue_name, query_scans_count_key, segment_count,
           config.compressor_name, role, config.max_query_segment_scans, sync_backoff, metadata_backoff,
-          config.need_sync_on_init, config.queue_push_batch_size, query_total_bytes_read_key, max_total_s3_bytes_read);
+          config.need_sync_on_init, config.queue_push_batch_size, query_total_bytes_read_key, max_total_s3_bytes_read,
+          MetadataWaitOptions{.stream_cancel_token = config.use_metadata_stream ? &cancel_token : nullptr,
+                              .stream_max_reads =
+                                  static_cast<unsigned int>(std::max(1, config.metadata_backoff.limit_retries))});
       break;
     }
     default:

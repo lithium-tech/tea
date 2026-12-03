@@ -26,7 +26,7 @@ class RedisReply {
 
   std::shared_ptr<redisReply> Get() const { return reply_; }
 
-  explicit RedisReply(redisReply* reply) : reply_(std::move(reply)) {}
+  explicit RedisReply(redisReply* reply) : reply_(reply, freeReplyObject) {}
 
  private:
   std::shared_ptr<redisReply> reply_;
@@ -38,6 +38,8 @@ class RedisClient {
                        std::chrono::milliseconds connection_timeout);
 
   RedisReply SendRequest(const std::vector<std::string>& argv);
+  RedisReply ReadStream(const std::string& key, const CancelToken& cancel_token);
+  std::unique_ptr<RedisClient> MakeBlockingClient() const;
 
   bool ErrorOnContext() const;
 
@@ -56,6 +58,7 @@ class RedisClient {
   int64_t error_count_ = 0;
   std::chrono::milliseconds request_timeout_;
   std::chrono::milliseconds connection_timeout_;
+  std::optional<Endpoint> endpoint_;
 };
 
 class SamovarRedisClient : public ISamovarClient {
@@ -68,6 +71,8 @@ class SamovarRedisClient : public ISamovarClient {
 
   void SetCell(const std::string& cell_name, const std::string& message, std::chrono::seconds ttl) override;
   std::optional<std::string> GetCell(const std::string& cell_name) override;
+  void SetStreamCell(const std::string& cell_name, const std::string& message, std::chrono::seconds ttl) override;
+  std::optional<std::string> ReadStreamCell(const std::string& cell_name, const CancelToken& cancel_token) override;
 
   void SetNumericCell(const std::string& cell_name, int value, std::chrono::seconds ttl) override;
   std::optional<int> GetNumericCell(const std::string& cell_name) override;
@@ -96,6 +101,10 @@ class SamovarRedisClient : public ISamovarClient {
   bool ErrorOnMessage(std::shared_ptr<redisReply> reply) const;
 
   std::shared_ptr<RedisClient> underground_client_;
+  std::unique_ptr<RedisClient> stream_client_;
+  int64_t stream_request_count_ = 0;
+  int64_t stream_error_count_ = 0;
+  DurationTicks stream_response_time_ = 0;
   std::map<std::string, std::chrono::seconds> object_to_last_update_in_seconds_;
 };
 
