@@ -28,6 +28,17 @@ std::vector<samovar::AnnotatedDataEntry> MakeBatchRequest(std::shared_ptr<ISamov
 Batcher::Batcher(std::shared_ptr<ISamovarClient> client, std::shared_ptr<IBatchSizeScheduler> batch_size_scheduler)
     : client_(client), batch_size_scheduler_(batch_size_scheduler) {}
 
+std::optional<samovar::AnnotatedDataEntry> Batcher::GetNextDataEntryWithByteBudget(
+    const std::string& queue_name, const ScanByteBudget& budget) {
+  auto response = client_->PopQueueWithByteBudget(queue_name, budget);
+  if (!response) {
+    return std::nullopt;
+  }
+  samovar::AnnotatedDataEntry entry;
+  entry.ParseFromString(*response);
+  return entry;
+}
+
 std::optional<samovar::AnnotatedDataEntry> Batcher::GetNextDataEntry(const std::string& queue_name) {
   if (task_queue_.empty()) {
     int batch_size = batch_size_scheduler_->GetNextBatchSize();

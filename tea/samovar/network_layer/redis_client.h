@@ -65,6 +65,8 @@ class SamovarRedisClient : public ISamovarClient {
 
   void PushQueue(const std::string& queue_name, const std::vector<std::string>& elements) override;
   std::vector<std::string> PopQueue(const std::string& queue_name, int num_elements) override;
+  std::optional<std::string> PopQueueWithByteBudget(const std::string& queue_name,
+                                                  const ScanByteBudget& budget) override;
 
   void SetCell(const std::string& cell_name, const std::string& message, std::chrono::seconds ttl) override;
   std::optional<std::string> GetCell(const std::string& cell_name) override;
@@ -94,9 +96,11 @@ class SamovarRedisClient : public ISamovarClient {
 
  private:
   bool ErrorOnMessage(std::shared_ptr<redisReply> reply) const;
+  bool ShouldRefreshTTL(const std::string& object, std::chrono::seconds ttl);
 
   std::shared_ptr<RedisClient> underground_client_;
   std::map<std::string, std::chrono::seconds> object_to_last_update_in_seconds_;
+  std::string pop_with_byte_budget_sha_;
 };
 
 }  // namespace tea::samovar

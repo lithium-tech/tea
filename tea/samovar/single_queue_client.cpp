@@ -70,7 +70,7 @@ SingleQueueClient::SingleQueueClient(std::shared_ptr<ISamovarClient> client, std
                                      uint64_t max_query_segment_scans, std::shared_ptr<IBackoff> sync_backoff,
                                      std::shared_ptr<IBackoff> metadata_backoff, bool need_sync_on_init,
                                      uint32_t queue_push_batch_size, const std::string& query_total_bytes_read_key,
-                                     uint64_t max_total_s3_bytes_read)
+                                     uint64_t max_total_s3_bytes_read, bool combine_s3_quota_with_pop)
     : client_(client),
       batcher_(batcher),
       ttl_seconds_(ttl_seconds),
@@ -83,7 +83,8 @@ SingleQueueClient::SingleQueueClient(std::shared_ptr<ISamovarClient> client, std
       segment_count_(segment_count),
       queue_push_batch_size_(queue_push_batch_size),
       query_total_bytes_read_key_(query_total_bytes_read_key),
-      max_total_s3_bytes_read_(max_total_s3_bytes_read) {
+      max_total_s3_bytes_read_(max_total_s3_bytes_read),
+      combine_s3_quota_with_pop_(combine_s3_quota_with_pop && max_total_s3_bytes_read != 0) {
   CheckQuerySegmentScansLimit(client_, query_scans_count_key, ttl_seconds_, max_query_segment_scans);
 
   // role semantics in context of SingleQueueClient class:
@@ -109,11 +110,19 @@ void SingleQueueClient::WaitForManifestsQueue() {
 }
 
 std::optional<samovar::AnnotatedDataEntry> SingleQueueClient::GetNextDataEntry() {
-  CheckTotalBytesReadLimit();
+  uint64_t bytes_delta = 0;
+  if (combine_s3_quota_with_pop_) {
+    bytes_delta = pending_bytes_read_.exchange(0, std::memory_order_relaxed);
+  } else {
+    CheckTotalBytesReadLimit();
+  }
 
   client_->UpdateTTL(std::vector{queue_id_, GetCheckpointCell()}, ttl_seconds_);
 
-  auto result = batcher_->GetNextDataEntry(queue_id_);
+  auto result = bytes_delta == 0 ? batcher_->GetNextDataEntry(queue_id_)
+                                 : batcher_->GetNextDataEntryWithByteBudget(
+                                       queue_id_, ScanByteBudget{query_total_bytes_read_key_, ttl_seconds_,
+                                                                max_total_s3_bytes_read_, bytes_delta});
   if (!result) {
     OnProcessingEnd();
   }

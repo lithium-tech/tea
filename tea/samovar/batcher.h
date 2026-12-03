@@ -35,6 +35,8 @@ class Batcher {
   explicit Batcher(std::shared_ptr<ISamovarClient> client, std::shared_ptr<IBatchSizeScheduler> batch_size_scheduler);
 
   std::optional<samovar::AnnotatedDataEntry> GetNextDataEntry(const std::string& queue_name);
+  std::optional<samovar::AnnotatedDataEntry> GetNextDataEntryWithByteBudget(const std::string& queue_name,
+                                                                        const ScanByteBudget& budget);
 
  private:
   std::shared_ptr<ISamovarClient> client_;

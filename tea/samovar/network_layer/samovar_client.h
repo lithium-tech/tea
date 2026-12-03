@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -35,10 +36,19 @@ T DoWithRetries(std::function<std::optional<T>()> operation, std::shared_ptr<IBa
   throw std::runtime_error("Max retries limit exceeded");
 }
 
+struct ScanByteBudget {
+  const std::string& key;
+  std::chrono::seconds ttl;
+  uint64_t limit;
+  uint64_t bytes_read;
+};
+
 class ISamovarClient {
  public:
   virtual void PushQueue(const std::string& queue_name, const std::vector<std::string>& elements) = 0;
   virtual std::vector<std::string> PopQueue(const std::string& queue_name, int num_elements) = 0;
+  virtual std::optional<std::string> PopQueueWithByteBudget(const std::string& queue_name,
+                                                           const ScanByteBudget& budget) = 0;
 
   virtual void SetCell(const std::string& cell_name, const std::string& message, std::chrono::seconds ttl) = 0;
   virtual std::optional<std::string> GetCell(const std::string& cell_name) = 0;
