@@ -128,23 +128,26 @@ TEST_F(OtherEngineGeneratedTable, MinMaxFilters2) {
   uint32_t rows_expected = 4'999;
   EXPECT_EQ(rows_retrieved, rows_expected);
 
+  // Samovar can give a segment no tasks, so check these counters across the scan.
+  int64_t files_read = 0;
+  int64_t filter_build = 0;
+  int64_t filter_apply = 0;
+  int64_t convert = 0;
+  int64_t heap_form_tuple = 0;
   for (const auto& stat : stats_state_->GetStats(false)) {
-    EXPECT_GE(stat.data().data_files_read(), 1);
-
-    {
-      const auto& duration = stat.durations();
-
-      auto filter_build = StatsState::DurationToNanos(duration.filter_build());
-      auto filter_apply = StatsState::DurationToNanos(duration.filter_apply());
-      auto convert = StatsState::DurationToNanos(duration.convert());
-      auto heap_form_tuple = StatsState::DurationToNanos(duration.heap_form_tuple());
-
-      EXPECT_GT(filter_build, 0);
-      EXPECT_GT(filter_apply, 0);
-      EXPECT_GT(convert, 0);
-      EXPECT_GT(heap_form_tuple, 0);
-    }
+    files_read += stat.data().data_files_read();
+    const auto& duration = stat.durations();
+    filter_build += StatsState::DurationToNanos(duration.filter_build());
+    filter_apply += StatsState::DurationToNanos(duration.filter_apply());
+    convert += StatsState::DurationToNanos(duration.convert());
+    heap_form_tuple += StatsState::DurationToNanos(duration.heap_form_tuple());
   }
+
+  EXPECT_GE(files_read, 1);
+  EXPECT_GT(filter_build, 0);
+  EXPECT_GT(filter_apply, 0);
+  EXPECT_GT(convert, 0);
+  EXPECT_GT(heap_form_tuple, 0);
 }
 
 TEST_F(OtherEngineGeneratedTable, SnapshotSelectionLatest) {
