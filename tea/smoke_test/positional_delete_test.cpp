@@ -439,7 +439,10 @@ TEST_F(RowGroupSkippedInDelete, IdealRowGroupDistribution) {
 
   EXPECT_EQ(deleted_rows, total_read_positional_rows);
   EXPECT_EQ(deleted_rows, total_skipped_data_rows);
-  EXPECT_GT(total_ignored_delete_rows, 0);
+  // Samovar may give one segment every data file, leaving no delete rows to ignore.
+  if (Environment::GetProfile() != "samovar") {
+    EXPECT_GT(total_ignored_delete_rows, 0);
+  }
 }
 
 TEST_F(RowGroupSkippedInDelete, RowGroupsWithMultipleRows) {
