@@ -54,6 +54,10 @@ class ISamovarClient {
   virtual void DeleteCell(const std::string& object) = 0;
   virtual void DeleteCells(const std::vector<std::string>& objects);
 
+  virtual int RegisterSegment(const std::string& query_scans_count_key,
+                              const std::vector<std::string>& cells_to_register, std::chrono::seconds ttl,
+                              bool check_query_scans) = 0;
+
   virtual DurationTicks GetTotalResponseDurationTicks() const = 0;
   virtual int64_t GetRequestCount() const = 0;
   virtual int64_t GetErrorsCount() const = 0;
