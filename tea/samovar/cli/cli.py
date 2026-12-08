@@ -70,7 +70,13 @@ def decode_meta(cell : str, host : str, port :str):
         raise ValueError(f"Incorrect meta type {stringify_type(classify_query(cell))}")
 
     client = redis.Redis(host=host, port=port, decode_responses=False)
-    proto_representation = client.get(cell)
+    if client.type(cell) == b"stream":
+        entries = client.xrevrange(cell, count=1)
+        proto_representation = entries[0][1].get(b"data") if entries else None
+    else:
+        proto_representation = client.get(cell)
+    if proto_representation is None:
+        raise ValueError(f"No metadata found in {cell}")
     print(proto_representation)
     new_scan_metadata = samovar_proto.ScanMetadata()
     new_scan_metadata.ParseFromString(proto_representation)

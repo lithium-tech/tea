@@ -38,6 +38,7 @@ class RedisClient {
                        std::chrono::milliseconds connection_timeout);
 
   RedisReply SendRequest(const std::vector<std::string>& argv);
+  RedisReply SendRequestWithTimeout(const std::vector<std::string>& argv, std::chrono::milliseconds timeout);
   std::vector<RedisReply> SendPipeline(const std::vector<std::vector<std::string>>& pipeline_argv);
 
   bool ErrorOnContext() const;
@@ -69,6 +70,9 @@ class SamovarRedisClient : public ISamovarClient {
 
   void SetCell(const std::string& cell_name, const std::string& message, std::chrono::seconds ttl) override;
   std::optional<std::string> GetCell(const std::string& cell_name) override;
+  void SetStreamCell(const std::string& cell_name, const std::string& message, std::chrono::seconds ttl) override;
+  std::optional<std::string> GetCellWithTimeout(const std::string& cell_name,
+                                                std::chrono::milliseconds timeout) override;
 
   void SetNumericCell(const std::string& cell_name, int value, std::chrono::seconds ttl) override;
   std::optional<int> GetNumericCell(const std::string& cell_name) override;
