@@ -32,7 +32,6 @@ std::string GetQueueName(int test_iter = 0) {
 }
 
 static constexpr const char* metadata_prefix = "/samovar_meta";
-static constexpr const char* file_list_prefix = "/file_list";
 static constexpr const char* checkpoint_prefix = "/checkpoint";
 static constexpr const char* processing_queue_prefix = "/processing";
 static constexpr const char* done_queue_prefix = "/done";
@@ -57,10 +56,6 @@ std::vector<std::string> SplitKey(const std::string& key, char delim = '/') {
 bool CheckRedisKey(const std::string& key) {
   if (key.substr(0, std::strlen(metadata_prefix)) == metadata_prefix) {
     return CheckRedisKey(key.substr(std::strlen(metadata_prefix)));
-  }
-
-  if (key.substr(0, std::strlen(file_list_prefix)) == file_list_prefix) {
-    return CheckRedisKey(key.substr(std::strlen(file_list_prefix)));
   }
 
   if (key.substr(0, std::strlen(checkpoint_prefix)) == checkpoint_prefix) {
@@ -601,6 +596,141 @@ TEST(RedisClient, DeleteCells) {
   req_count_before = redis_client->GetRequestCount();
   redis_client->DeleteCells({});
   EXPECT_EQ(redis_client->GetRequestCount(), req_count_before);
+
+  KillRedis();
+}
+
+TEST(ScanMetadataEmbeddedFileListTest, EmbeddedFileList) {
+  StartRedis();
+  FlushServer();
+
+  const std::string compressor_name = std::string(compression::kIdentityCompressorName);
+
+  auto backoff = std::make_shared<NoBackoff>(30);
+  auto batch_size_scheduler = std::make_shared<ConstantBatchSizeScheduler>(1);
+  auto redis_client =
+      std::make_shared<SamovarRedisClient>(std::vector<Endpoint>{Endpoint{.host = "0.0.0.0", .port = kDefaultPort}},
+                                           std::chrono::milliseconds(30000), std::chrono::milliseconds(3000));
+  auto batcher = std::make_shared<Batcher>(redis_client, batch_size_scheduler);
+  const std::string queue_name = GetQueueName(99);
+
+  const std::vector<std::string> test_files = {"s3://bucket/table/part-00000.parquet",
+                                               "s3://bucket/table/part-00001.parquet",
+                                               "s3://bucket/table/part-00002.parquet"};
+
+  {
+    auto coordinator =
+        SingleQueueClient(redis_client, batcher, std::chrono::seconds(std::numeric_limits<int32_t>::max()), queue_name,
+                          "", 2, compressor_name, SamovarRole::kCoordinator, 0, backoff, backoff, false, 1, "", 0);
+
+    samovar::ScanMetadata scan_metadata;
+    auto* partition = scan_metadata.add_partitions();
+    partition->add_layers();
+
+    samovar::FileList file_list;
+    for (const auto& file : test_files) {
+      file_list.add_filenames(file);
+    }
+
+    coordinator.FillFilesQueue(std::move(scan_metadata), std::move(file_list), {});
+  }
+
+  {
+    auto simple_client = RedisClient(std::vector<Endpoint>{Endpoint{.host = "0.0.0.0", .port = kDefaultPort}},
+                                     std::chrono::milliseconds(30000), std::chrono::milliseconds(3000));
+    auto all_keys = simple_client.SendRequest({"keys", "*"});
+    bool found_meta = false;
+    for (size_t i = 0; i < all_keys.Get()->elements; ++i) {
+      std::string key = all_keys.Get()->element[i]->str;
+      if (key.find("/samovar_meta") != std::string::npos) {
+        found_meta = true;
+      }
+    }
+    EXPECT_TRUE(found_meta);
+  }
+
+  {
+    auto follower =
+        SingleQueueClient(redis_client, batcher, std::chrono::seconds(std::numeric_limits<int32_t>::max()), queue_name,
+                          "", 2, compressor_name, SamovarRole::kFollower, 0, backoff, backoff, false, 1, "", 0);
+
+    const auto& meta = follower.GetPlannedMetadata();
+    EXPECT_TRUE(meta.has_file_list());
+    EXPECT_EQ(meta.file_list().filenames_size(), static_cast<int>(test_files.size()));
+
+    const auto& files = follower.GetFileList();
+    EXPECT_EQ(files.filenames_size(), static_cast<int>(test_files.size()));
+    for (int i = 0; i < static_cast<int>(test_files.size()); ++i) {
+      EXPECT_EQ(files.filenames(i), test_files[i]);
+    }
+  }
+
+  KillRedis();
+}
+
+TEST(SamovarDistributedMetadata, ManifestsQueue) {
+  StartRedis();
+  FlushServer();
+
+  auto backoff = std::make_shared<NoBackoff>(30);
+  auto batch_size_scheduler = std::make_shared<ConstantBatchSizeScheduler>(1);
+  auto redis_client =
+      std::make_shared<SamovarRedisClient>(std::vector<Endpoint>{Endpoint{.host = "0.0.0.0", .port = kDefaultPort}},
+                                           std::chrono::milliseconds(30000), std::chrono::milliseconds(3000));
+  auto batcher = std::make_shared<Batcher>(redis_client, batch_size_scheduler);
+  const std::string queue_name = GetQueueName(100);
+  const std::string compressor_name = std::string(compression::kIdentityCompressorName);
+
+  const std::vector<std::string> manifest_paths = {"s3://bucket/table/metadata/v1.m3",
+                                                   "s3://bucket/table/metadata/v2.m3"};
+
+  {
+    auto producer =
+        SingleQueueClient(redis_client, batcher, std::chrono::seconds(std::numeric_limits<int32_t>::max()), queue_name,
+                          "", 2, compressor_name, SamovarRole::kCoordinator, 0, backoff, backoff, false, 1, "", 0);
+
+    samovar::ScanMetadata scan_metadata;
+    scan_metadata.add_partitions()->add_layers();
+
+    std::vector<samovar::ManifestList> manifests;
+    for (const auto& manifest_path : manifest_paths) {
+      samovar::ManifestList manifest;
+      manifest.set_file_path(manifest_path);
+      manifests.push_back(std::move(manifest));
+    }
+
+    producer.FillManifestsQueue(std::move(scan_metadata), manifests);
+  }
+
+  {
+    // What is actually stored in the metadata cell: distributed mode is on, file list is absent
+    auto raw_metadata = redis_client->GetCell(std::string(metadata_prefix) + queue_name);
+    ASSERT_TRUE(raw_metadata.has_value());
+    samovar::ScanMetadata stored_metadata;
+    ASSERT_TRUE(stored_metadata.ParseFromString(raw_metadata.value()));
+    EXPECT_TRUE(stored_metadata.use_distributed_metadata_processing());
+    EXPECT_FALSE(stored_metadata.has_file_list());
+  }
+
+  {
+    auto consumer =
+        SingleQueueClient(redis_client, batcher, std::chrono::seconds(std::numeric_limits<int32_t>::max()), queue_name,
+                          "", 2, compressor_name, SamovarRole::kFollower, 0, backoff, backoff, false, 1, "", 0);
+
+    const auto& planned_metadata = consumer.GetPlannedMetadata();
+    EXPECT_TRUE(planned_metadata.use_distributed_metadata_processing());
+    EXPECT_FALSE(planned_metadata.has_file_list());
+
+    // file list is not used in distributed mode and must not blow up
+    EXPECT_EQ(consumer.GetFileList().filenames_size(), 0);
+
+    for (const auto& manifest_path : manifest_paths) {
+      auto manifest = consumer.GetNextManifest();
+      ASSERT_TRUE(manifest.has_value());
+      EXPECT_EQ(manifest->file_path(), manifest_path);
+    }
+    EXPECT_FALSE(consumer.GetNextManifest().has_value());
+  }
 
   KillRedis();
 }

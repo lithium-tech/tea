@@ -75,6 +75,9 @@ def decode_meta(cell : str, host : str, port :str):
     new_scan_metadata = samovar_proto.ScanMetadata()
     new_scan_metadata.ParseFromString(proto_representation)
     print(new_scan_metadata)
+    if new_scan_metadata.HasField("file_list"):
+        print("Embedded FileList:")
+        print(new_scan_metadata.file_list)
 
 def decode_queue(cell : str, host : str, port : str):
     if classify_query(cell) != MetaType.QUEUE:

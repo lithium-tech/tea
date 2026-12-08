@@ -18,17 +18,13 @@
 namespace tea {
 
 static constexpr const char* metadata_prefix = "/samovar_meta";
-static constexpr const char* file_list_prefix = "/file_list";
 static constexpr const char* checkpoint_prefix = "/checkpoint";
 
-enum class CellType { kMetadataCell, kFileListCell, kCheckPointCell, kQueueCell };
+enum class CellType { kMetadataCell, kCheckPointCell, kQueueCell };
 
 CellType ClassifyCell(const std::string& cell) {
   if (cell.starts_with(metadata_prefix)) {
     return CellType::kMetadataCell;
-  }
-  if (cell.starts_with(file_list_prefix)) {
-    return CellType::kFileListCell;
   }
   if (cell.starts_with(checkpoint_prefix)) {
     return CellType::kCheckPointCell;
@@ -127,6 +123,29 @@ TEST_F(SamovarTest, CheckQueues) {
     }
   }
   async_select_query.CancelQuery(*this->conn_);
+}
+
+TEST_F(SamovarTest, DistributedMetadataParsing) {
+  if (Environment::GetProfile() != "samovar") {
+    return;
+  }
+  Environment::SetProfile("samovar_distributed");
+  [[maybe_unused]] auto change_profile_defer = Defer([] { Environment::SetProfile("samovar"); });
+
+  auto column1 = MakeInt32Column("col1", 1, OptionalVector<int32_t>{1, 2, 3});
+  auto column2 = MakeInt32Column("col2", 2, OptionalVector<int32_t>{4, 5, 6});
+
+  for (int i = 0; i < 2; ++i) {
+    ASSIGN_OR_FAIL(auto file_path, state_->WriteFile({column1, column2}));
+    ASSERT_OK(state_->AddDataFiles({file_path}));
+  }
+
+  ASSIGN_OR_FAIL(auto defer, state_->CreateTable({GreenplumColumnInfo{.name = "col1", .type = "int4"},
+                                                  GreenplumColumnInfo{.name = "col2", .type = "int4"}}));
+
+  ASSIGN_OR_FAIL(pq::ScanResult result, pq::TableScanQuery(kDefaultTableName, "count(*)").Run(*this->conn_));
+  auto expected = pq::ScanResult({"count"}, {{"6"}});
+  ASSERT_EQ(result, expected);
 }
 
 }  // namespace tea
