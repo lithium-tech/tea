@@ -181,6 +181,20 @@
                 "time_before_processing_ms": 10000
             }
         },
+        "samovar_distributed": {
+            "samovar": {
+                "use_samovar": true,
+                "backoff_type": "exp",
+                "exponential_backoff_sleep_coef": 2.5,
+                "exponential_backoff_limit_ms": 5000,
+                "limit_retries": 50,
+                "samovar": "iamincorrecthost:6379,0.0.0.0:6379",
+                "split_type": "offsets"
+            },
+            "limits": {
+                "samovar_distributed_metadata_parsing_files_threshold": 1
+            }
+        },
         "nessie": {
             "catalog": {
                 "type": "nessie",
