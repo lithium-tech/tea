@@ -30,22 +30,6 @@ void SyncSegments(std::shared_ptr<ISamovarClient> client, const std::string& cel
       backoff, msg);
 }
 
-void CheckQuerySegmentScansLimit(std::shared_ptr<ISamovarClient> client, const std::string& query_scans_count_key,
-                                 std::chrono::seconds ttl_seconds, uint64_t max_query_segment_scans) {
-  if (max_query_segment_scans == 0) {
-    return;
-  }
-  const int scans_count = client->IncreaseNumericCell(query_scans_count_key);
-  client->UpdateTTL(query_scans_count_key, ttl_seconds);
-  if (static_cast<uint64_t>(scans_count) <= max_query_segment_scans) {
-    return;
-  }
-  throw std::runtime_error("Query exceeds Samovar scan limit: " + std::to_string(scans_count) +
-                           " scans started (limit is " + std::to_string(max_query_segment_scans) +
-                           "). Consider simplifying the query, reducing the number of JOIN/UNION ALL operators, "
-                           "or splitting it into separate queries");
-}
-
 void CheckQueryTotalBytesReadLimit(std::shared_ptr<ISamovarClient> client,
                                    const std::string& query_total_bytes_read_key, std::chrono::seconds ttl_seconds,
                                    uint64_t max_total_s3_bytes_read, uint64_t bytes_delta) {
@@ -84,18 +68,28 @@ SingleQueueClient::SingleQueueClient(std::shared_ptr<ISamovarClient> client, std
       queue_push_batch_size_(queue_push_batch_size),
       query_total_bytes_read_key_(query_total_bytes_read_key),
       max_total_s3_bytes_read_(max_total_s3_bytes_read) {
-  CheckQuerySegmentScansLimit(client_, query_scans_count_key, ttl_seconds_, max_query_segment_scans);
+  const bool check_query_scans = (max_query_segment_scans > 0 && !query_scans_count_key.empty());
 
   // role semantics in context of SingleQueueClient class:
   // kCoordinator means that segment will write metadata
   // kFollower means that:
   // * segment will write write and read metadata
   // * or segment will read metadata
+  std::vector<std::string> cells_to_register;
   if (role == SamovarRole::kFollower) {
-    client_->IncreaseNumericCell(GetCheckpointCell());
-    client_->UpdateTTL(GetCheckpointCell(), ttl_seconds_);
-    client_->IncreaseNumericCell(GetInitScanCell());
-    client_->UpdateTTL(GetInitScanCell(), ttl_seconds_);
+    cells_to_register.push_back(GetCheckpointCell());
+    cells_to_register.push_back(GetInitScanCell());
+  }
+
+  if (check_query_scans || !cells_to_register.empty()) {
+    const int scans_count =
+        client_->RegisterSegment(query_scans_count_key, cells_to_register, ttl_seconds_, check_query_scans);
+    if (check_query_scans && static_cast<uint64_t>(scans_count) > max_query_segment_scans) {
+      throw std::runtime_error("Query exceeds Samovar scan limit: " + std::to_string(scans_count) +
+                               " scans started (limit is " + std::to_string(max_query_segment_scans) +
+                               "). Consider simplifying the query, reducing the number of JOIN/UNION ALL operators, "
+                               "or splitting it into separate queries");
+    }
   }
 }
 
