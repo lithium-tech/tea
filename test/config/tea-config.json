@@ -49,7 +49,9 @@
             "substitute_unicode_if_json_type": true
         },
         "samovar": {
-            "ttl_seconds": 4000
+            "ttl_seconds": 4000,
+            "use_xread_for_scan_metadata": true,
+            "xread_timeout_ms": 500
         }
     },
     "profiles": {
