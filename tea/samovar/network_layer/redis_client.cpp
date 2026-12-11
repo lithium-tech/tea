@@ -18,10 +18,10 @@ namespace tea::samovar {
 namespace {
 
 timeval ConvertTimeout(std::chrono::milliseconds timeout) {
-  const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(timeout);
-  const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(timeout - seconds);
-  return {static_cast<decltype(timeval{}.tv_sec)>(seconds.count()),
-          static_cast<decltype(timeval{}.tv_usec)>(micros.count())};
+  int num_seconds = timeout.count() / 1000;
+  int num_rest_milliseconds = timeout.count() - 1000 * num_seconds;
+  timeval conn_timeout = {num_seconds, num_rest_milliseconds * 1000};
+  return conn_timeout;
 }
 
 }  // namespace
