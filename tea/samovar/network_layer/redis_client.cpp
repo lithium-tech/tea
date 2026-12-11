@@ -86,6 +86,7 @@ RedisReply RedisClient::SendBlockingRequest(const std::vector<std::string>& argv
   if (request_timeout_ == std::chrono::milliseconds::zero()) {
     return SendRequest(argv);
   }
+  // Add the configured network timeout to give Redis time to reply after BLOCK expires.
   const auto timeout = wait_timeout + request_timeout_;
   Defer restore_timeout([&] {
     if (redisSetTimeout(redis_context_.get(), ConvertTimeout(request_timeout_)) != REDIS_OK) {
@@ -251,6 +252,9 @@ std::optional<std::string> SamovarRedisClient::GetCell(const std::string& cell_n
 
 void SamovarRedisClient::SetStreamCell(const std::string& cell_name, const std::string& message,
                                        std::chrono::seconds ttl) {
+  // Publish metadata and set the stream TTL in one transaction.
+  // Without a transaction, a disconnect between XADD and EXPIRE could leave
+  // a new stream without a TTL, so it could remain in Redis indefinitely.
   const auto replies = underground_client_->SendPipeline({{"MULTI"},
                                                           {"XADD", cell_name, "MAXLEN", "=", "1", "*", "data", message},
                                                           {"EXPIRE", cell_name, std::to_string(ttl.count())},
@@ -269,6 +273,7 @@ void SamovarRedisClient::SetStreamCell(const std::string& cell_name, const std::
     }
     check_error(*response);
   }
+  // EXEC returns the XADD and EXPIRE replies in command order.
   const auto& result = *replies.back().Get();
   if (result.type != REDIS_REPLY_ARRAY || result.elements != 2) {
     throw std::runtime_error("Can not publish metadata stream " + cell_name);
@@ -287,6 +292,8 @@ std::optional<std::string> SamovarRedisClient::GetCellWithTimeout(const std::str
   if (timeout <= std::chrono::milliseconds::zero()) {
     throw std::invalid_argument("XREAD requires a positive timeout");
   }
+  // Redis assigns the entry ID when the coordinator publishes metadata.
+  // Read from 0-0 because we only need the first available entry.
   auto reply =
       underground_client_
           ->SendBlockingRequest(
@@ -296,6 +303,8 @@ std::optional<std::string> SamovarRedisClient::GetCellWithTimeout(const std::str
   if (reply->type == REDIS_REPLY_NIL) {
     return std::nullopt;
   }
+  // The RESP2 reply for our XREAD is [[stream_key, [[entry_id, ["data", payload]]]]].
+  // https://redis.io/docs/latest/commands/xread/#return-information
   const auto element_at = [](redisReply* array, size_t index) {
     return array && array->type == REDIS_REPLY_ARRAY && array->elements > index ? array->element[index] : nullptr;
   };
