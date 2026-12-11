@@ -292,7 +292,7 @@ std::optional<std::string> SamovarRedisClient::GetCellWithTimeout(const std::str
     throw std::invalid_argument("XREAD requires a positive timeout");
   }
   // Redis assigns the entry ID when the coordinator publishes metadata.
-  // Use 0-0 with COUNT 1 to read the first available entry.
+  // Use 0-0 with COUNT 1 to read the first (and only) available entry.
   // If the stream is empty, BLOCK waits for the coordinator to publish it.
   // https://redis.io/docs/latest/develop/data-types/streams/#listening-for-new-items-with-xread
   auto reply =
