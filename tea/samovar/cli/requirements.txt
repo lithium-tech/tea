@@ -2,3 +2,4 @@ argparse
 lz4
 redis
 protobuf
+python-snappy

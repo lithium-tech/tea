@@ -683,11 +683,13 @@ TEST(RedisClient, DeleteCells) {
   KillRedis();
 }
 
-TEST(ScanMetadataEmbeddedFileListTest, EmbeddedFileList) {
+class ScanMetadataEmbeddedFileListTest : public testing::TestWithParam<std::string> {};
+
+TEST_P(ScanMetadataEmbeddedFileListTest, EmbeddedFileList) {
   StartRedis();
   FlushServer();
 
-  const std::string compressor_name = std::string(compression::kIdentityCompressorName);
+  const auto& compressor_name = GetParam();
 
   auto backoff = std::make_shared<NoBackoff>(30);
   auto batch_size_scheduler = std::make_shared<ConstantBatchSizeScheduler>(1);
@@ -730,6 +732,21 @@ TEST(ScanMetadataEmbeddedFileListTest, EmbeddedFileList) {
       }
     }
     EXPECT_TRUE(found_meta);
+    auto encoded = redis_client->GetCell(std::string(metadata_prefix) + queue_name);
+    if (encoded) {
+      samovar::ScanMetadata metadata;
+      EXPECT_TRUE(metadata.ParseFromString(*encoded));
+      const auto& file_list = metadata.file_list();
+      if (compressor_name == compression::kIdentityCompressorName) {
+        EXPECT_EQ(file_list.filenames_size(), static_cast<int>(test_files.size()));
+        EXPECT_TRUE(file_list.compressed_representation().empty());
+      } else {
+        EXPECT_EQ(file_list.filenames_size(), 0);
+        EXPECT_FALSE(file_list.compressed_representation().empty());
+      }
+    } else {
+      ADD_FAILURE() << "Missing scan metadata";
+    }
   }
 
   {
@@ -750,6 +767,8 @@ TEST(ScanMetadataEmbeddedFileListTest, EmbeddedFileList) {
 
   KillRedis();
 }
+
+INSTANTIATE_TEST_SUITE_P(Codecs, ScanMetadataEmbeddedFileListTest, testing::Values("identity", "lz4", "snappy"));
 
 TEST(SamovarDistributedMetadata, ManifestsQueue) {
   StartRedis();
