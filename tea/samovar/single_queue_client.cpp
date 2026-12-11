@@ -174,18 +174,14 @@ std::string SingleQueueClient::WaitForMetadata() {
 
   const CancelToken* cancel_token = metadata_wait_.stream_cancel_token;
   const unsigned int max_reads = std::max(1u, metadata_wait_.stream_max_reads);
-  return DoWithRetries<std::string>(
-      [&]() -> std::optional<std::string> {
-        if (cancel_token && cancel_token->IsCancelled()) {
-          return std::nullopt;
-        }
-        auto metadata = client_->GetCellWithTimeout(cell_name, metadata_wait_.stream_timeout);
-        if (metadata && cancel_token && cancel_token->IsCancelled()) {
-          return std::nullopt;
-        }
-        return metadata;
-      },
-      std::make_shared<NoBackoff>(max_reads, cancel_token), kWaitMessage);
+  const auto is_cancelled = [&] { return cancel_token && cancel_token->IsCancelled(); };
+  for (unsigned int attempt = 0; attempt < max_reads && !is_cancelled(); ++attempt) {
+    if (auto metadata = client_->GetCellWithTimeout(cell_name, metadata_wait_.stream_timeout);
+        metadata && !is_cancelled()) {
+      return std::move(*metadata);
+    }
+  }
+  throw MakeRetryError(kWaitMessage, is_cancelled() ? IBackoff::Result::kQueryCancelled : IBackoff::Result::kStop);
 }
 
 void SingleQueueClient::SetMetadata(const std::string& value) {

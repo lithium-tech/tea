@@ -23,13 +23,9 @@ static constexpr int kDefaultIncrement = 2;
 
 }  // namespace
 
-NoBackoff::NoBackoff(unsigned int limit_retries, const CancelToken* cancel_token)
-    : limit_retries_(limit_retries), cancel_token_(cancel_token) {}
+NoBackoff::NoBackoff(unsigned int limit_retries) : limit_retries_(limit_retries) {}
 
 IBackoff::Result NoBackoff::Wait() {
-  if (cancel_token_ && cancel_token_->IsCancelled()) {
-    return Result::kQueryCancelled;
-  }
   num_iterations_++;
   if (limit_retries_ <= num_iterations_) {
     return Result::kStop;

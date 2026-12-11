@@ -16,6 +16,11 @@ namespace tea::samovar {
 
 static constexpr int MAX_RETRIES = 1000000;
 
+inline std::runtime_error MakeRetryError(const std::string& message, IBackoff::Result result) {
+  const auto reason = result == IBackoff::Result::kQueryCancelled ? "failed" : "cancelled";
+  return std::runtime_error("Samovar: " + message + " (query " + reason + ")");
+}
+
 template <typename T>
 T DoWithRetries(std::function<std::optional<T>()> operation, std::shared_ptr<IBackoff> backoff,
                 const std::string& message) {
@@ -26,8 +31,7 @@ T DoWithRetries(std::function<std::optional<T>()> operation, std::shared_ptr<IBa
       if (response == IBackoff::Result::kShouldRetry) {
         continue;
       }
-      std::string reason = response == IBackoff::Result::kQueryCancelled ? "failed" : "cancelled";
-      throw std::runtime_error("Samovar: " + message + " (query " + reason + ")");
+      throw MakeRetryError(message, response);
     }
     backoff->OnSuccess();
     return *maybe_answer;
