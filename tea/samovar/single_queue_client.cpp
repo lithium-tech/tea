@@ -185,8 +185,7 @@ void SingleQueueClient::FillCommonInfo(samovar::ScanMetadata&& scan_metadata, sa
       compressor->Compress(data);
       file_list->set_compressed_representation(std::move(data));
     }
-    if (file_list->compressed_representation().empty() ||
-        file_list->ByteSizeLong() >= file_list_to_send.ByteSizeLong()) {
+    if (file_list->compressed_representation().empty()) {
       *file_list = file_list_to_send;
     }
   }
