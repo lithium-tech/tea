@@ -361,22 +361,25 @@ TEST_F(RedisXReadTest, RestoresSocketTimeoutAfterXRead) {
   EXPECT_EQ(client.GetSocketTimeout(SO_SNDTIMEO), write_timeout);
 }
 
-TEST_F(RedisXReadTest, SocketErrorMatchesGet) {
+TEST_F(RedisXReadTest, SocketTimeoutMatchesGet) {
   using namespace std::chrono_literals;
-  SamovarRedisClient get_client(endpoints_, 1s, 1s);
-  SamovarRedisClient xread_client(endpoints_, 1s, 1s);
+  SamovarRedisClient get_client(endpoints_, 200ms, 1s);
+  SamovarRedisClient xread_client(endpoints_, 200ms, 1s);
+  RedisClient control(endpoints_, 1s, 1s);
   const std::string key = std::string(metadata_prefix) + GetQueueName();
-  KillRedis();
+  auto pause_reply = control.SendRequest({"CLIENT", "PAUSE", "5000"}).Get();
+  ASSERT_TRUE(pause_reply);
+  ASSERT_EQ(pause_reply->type, REDIS_REPLY_STATUS);
 
   std::string get_error;
   try {
     get_client.GetCell(key);
-    FAIL() << "GET must fail after Redis disconnects";
+    FAIL() << "GET must time out while Redis pauses commands";
   } catch (const std::runtime_error& error) {
     get_error = error.what();
   }
   ASSERT_THAT(get_error, testing::StartsWith("Can not get cell " + key + ": "));
-  EXPECT_THAT([&] { xread_client.GetCellWithTimeout(key, 500ms); },
+  EXPECT_THAT([&] { xread_client.GetCellWithTimeout(key, 100ms); },
               testing::ThrowsMessage<std::runtime_error>(testing::Eq(get_error)));
 }
 
