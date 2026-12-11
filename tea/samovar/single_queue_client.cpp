@@ -4,7 +4,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -167,31 +166,26 @@ const samovar::ScanMetadata& SingleQueueClient::GetPlannedMetadata() {
 }
 
 std::string SingleQueueClient::WaitForMetadata() {
-  constexpr std::string_view kWaitMessage = "wait_meta_from_coordinator";
+  constexpr auto kWaitMessage = "wait_meta_from_coordinator";
   const auto cell_name = GetMetadataCell();
   if (!metadata_wait_.use_xread_for_scan_metadata) {
-    return DoWithRetries<std::string>([&]() { return client_->GetCell(cell_name); }, metadata_backoff_,
-                                      std::string(kWaitMessage));
+    return DoWithRetries<std::string>([&]() { return client_->GetCell(cell_name); }, metadata_backoff_, kWaitMessage);
   }
 
-  const auto failure = [&](std::string_view reason) {
-    return std::runtime_error("Samovar: " + std::string(kWaitMessage) + " (query " + std::string(reason) + ")");
-  };
   const CancelToken* cancel_token = metadata_wait_.stream_cancel_token;
   const unsigned int max_reads = std::max(1u, metadata_wait_.stream_max_reads);
-  for (unsigned int attempt = 0; attempt < max_reads; ++attempt) {
-    if (cancel_token && cancel_token->IsCancelled()) {
-      throw failure("cancelled");
-    }
-    auto metadata = client_->GetCellWithTimeout(cell_name, metadata_wait_.stream_timeout);
-    if (metadata) {
-      if (cancel_token && cancel_token->IsCancelled()) {
-        throw failure("cancelled");
-      }
-      return *metadata;
-    }
-  }
-  throw failure("failed");
+  return DoWithRetries<std::string>(
+      [&]() -> std::optional<std::string> {
+        if (cancel_token && cancel_token->IsCancelled()) {
+          return std::nullopt;
+        }
+        auto metadata = client_->GetCellWithTimeout(cell_name, metadata_wait_.stream_timeout);
+        if (metadata && cancel_token && cancel_token->IsCancelled()) {
+          return std::nullopt;
+        }
+        return metadata;
+      },
+      std::make_shared<NoBackoff>(max_reads, cancel_token), kWaitMessage);
 }
 
 void SingleQueueClient::SetMetadata(const std::string& value) {

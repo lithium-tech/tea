@@ -17,6 +17,10 @@ namespace tea::samovar {
 
 namespace {
 
+std::runtime_error CellReadError(const std::string& cell_name, const std::string& reason) {
+  return std::runtime_error("Can not get cell " + cell_name + ": " + reason);
+}
+
 timeval ConvertTimeout(std::chrono::milliseconds timeout) {
   int num_seconds = timeout.count() / 1000;
   int num_rest_milliseconds = timeout.count() - 1000 * num_seconds;
@@ -90,7 +94,7 @@ RedisReply RedisClient::SendBlockingRequest(const std::vector<std::string>& argv
   });
   if (redisSetTimeout(redis_context_.get(), ConvertTimeout(timeout)) != REDIS_OK) {
     ++error_count_;
-    throw std::runtime_error("Can not set Redis request timeout: " + GetErrorMessage());
+    return {};
   }
   return SendRequest(argv);
 }
@@ -234,15 +238,15 @@ void SamovarRedisClient::SetCell(const std::string& cell_name, const std::string
 }
 
 std::optional<std::string> SamovarRedisClient::GetCell(const std::string& cell_name) {
-  auto reply = underground_client_->SendRequest({"GET", cell_name});
-  auto reply_repr = reply.Get();
-  if (ErrorOnMessage(reply_repr)) {
-    throw std::runtime_error("Can not get cell " + cell_name + ": " + underground_client_->GetErrorMessage());
-  }
-  if (reply_repr->type == REDIS_REPLY_NIL) {
+  auto reply = underground_client_->SendRequest({"GET", cell_name}).Get();
+  CheckCellReadReply(cell_name, reply);
+  if (reply->type == REDIS_REPLY_NIL) {
     return std::nullopt;
   }
-  return std::string(reply_repr->str, reply_repr->len);
+  if (reply->type != REDIS_REPLY_STRING) {
+    throw CellReadError(cell_name, "invalid response");
+  }
+  return std::string(reply->str, reply->len);
 }
 
 void SamovarRedisClient::SetStreamCell(const std::string& cell_name, const std::string& message,
@@ -288,12 +292,7 @@ std::optional<std::string> SamovarRedisClient::GetCellWithTimeout(const std::str
           ->SendBlockingRequest(
               {"XREAD", "COUNT", "1", "BLOCK", std::to_string(timeout.count()), "STREAMS", cell_name, "0-0"}, timeout)
           .Get();
-  if (ErrorOnMessage(reply)) {
-    throw std::runtime_error("Can not read XREAD for " + cell_name + ": " + underground_client_->GetErrorMessage());
-  }
-  if (reply->type == REDIS_REPLY_ERROR) {
-    throw std::runtime_error("XREAD failed for " + cell_name + ": " + std::string(reply->str, reply->len));
-  }
+  CheckCellReadReply(cell_name, reply);
   if (reply->type == REDIS_REPLY_NIL) {
     return std::nullopt;
   }
@@ -303,7 +302,7 @@ std::optional<std::string> SamovarRedisClient::GetCellWithTimeout(const std::str
   auto* entry = element_at(element_at(element_at(reply.get(), 0), 1), 0);
   auto* value = element_at(element_at(entry, 1), 1);
   if (!value || value->type != REDIS_REPLY_STRING) {
-    throw std::runtime_error("Invalid XREAD response for metadata stream " + cell_name);
+    throw CellReadError(cell_name, "invalid response");
   }
   return std::string(value->str, value->len);
 }
@@ -442,6 +441,16 @@ int SamovarRedisClient::RegisterSegment(const std::string& query_scans_count_key
   }
 
   return scans_count;
+}
+
+void SamovarRedisClient::CheckCellReadReply(const std::string& cell_name,
+                                            const std::shared_ptr<redisReply>& reply) const {
+  if (ErrorOnMessage(reply)) {
+    throw CellReadError(cell_name, underground_client_->GetErrorMessage());
+  }
+  if (reply->type == REDIS_REPLY_ERROR) {
+    throw CellReadError(cell_name, std::string(reply->str, reply->len));
+  }
 }
 
 bool SamovarRedisClient::ErrorOnMessage(std::shared_ptr<redisReply> reply) const {

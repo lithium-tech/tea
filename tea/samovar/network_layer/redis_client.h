@@ -102,6 +102,7 @@ class SamovarRedisClient : public ISamovarClient {
   void Clear();
 
  private:
+  void CheckCellReadReply(const std::string& cell_name, const std::shared_ptr<redisReply>& reply) const;
   bool ErrorOnMessage(std::shared_ptr<redisReply> reply) const;
 
   std::shared_ptr<RedisClient> underground_client_;

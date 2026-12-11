@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 
+#include "gmock/gmock-matchers.h"
 #include "gtest/gtest.h"
 
 #include "tea/common/config.h"
@@ -358,6 +359,61 @@ TEST_F(RedisXReadTest, RestoresSocketTimeoutAfterXRead) {
   EXPECT_EQ(reply->type, REDIS_REPLY_NIL);
   EXPECT_EQ(client.GetSocketTimeout(SO_RCVTIMEO), read_timeout);
   EXPECT_EQ(client.GetSocketTimeout(SO_SNDTIMEO), write_timeout);
+}
+
+TEST_F(RedisXReadTest, SocketErrorMatchesGet) {
+  using namespace std::chrono_literals;
+  SamovarRedisClient get_client(endpoints_, 1s, 1s);
+  SamovarRedisClient xread_client(endpoints_, 1s, 1s);
+  const std::string key = std::string(metadata_prefix) + GetQueueName();
+  KillRedis();
+
+  std::string get_error;
+  try {
+    get_client.GetCell(key);
+    FAIL() << "GET must fail after Redis disconnects";
+  } catch (const std::runtime_error& error) {
+    get_error = error.what();
+  }
+  ASSERT_THAT(get_error, testing::StartsWith("Can not get cell " + key + ": "));
+  EXPECT_THAT([&] { xread_client.GetCellWithTimeout(key, 500ms); },
+              testing::ThrowsMessage<std::runtime_error>(testing::Eq(get_error)));
+}
+
+TEST_F(RedisXReadTest, WrongTypeMatchesGet) {
+  using namespace std::chrono_literals;
+  SamovarRedisClient client(endpoints_, 1s, 1s);
+  const std::string key = std::string(metadata_prefix) + GetQueueName();
+  const std::string message =
+      "Can not get cell " + key + ": WRONGTYPE Operation against a key holding the wrong kind of value";
+
+  client.SetStreamCell(key, "metadata", 60s);
+  EXPECT_THAT([&] { client.GetCell(key); }, testing::ThrowsMessage<std::runtime_error>(testing::Eq(message)));
+  client.SetCell(key, "metadata", 60s);
+  EXPECT_THAT([&] { client.GetCellWithTimeout(key, 500ms); },
+              testing::ThrowsMessage<std::runtime_error>(testing::Eq(message)));
+}
+
+TEST_F(RedisXReadTest, RetryExhaustionMatchesGet) {
+  using namespace std::chrono_literals;
+  auto redis_client = std::make_shared<SamovarRedisClient>(endpoints_, 1s, 1s);
+  auto batcher = std::make_shared<Batcher>(redis_client, std::make_shared<ConstantBatchSizeScheduler>(1));
+  const CancelToken cancel_token;
+  const std::string message = "Samovar: wait_meta_from_coordinator (query cancelled)";
+  const auto queue = GetQueueName();
+
+  for (const bool use_xread : {false, true}) {
+    SCOPED_TRACE(use_xread);
+    auto backoff = std::make_shared<NoBackoff>(2);
+    SingleQueueClient client(redis_client, batcher, 60s, queue, "", 1,
+                             std::string(compression::kIdentityCompressorName), SamovarRole::kCoordinator, 0, backoff,
+                             backoff, false, 1, "", 0,
+                             {.use_xread_for_scan_metadata = use_xread,
+                              .stream_cancel_token = &cancel_token,
+                              .stream_max_reads = 2,
+                              .stream_timeout = 100ms});
+    EXPECT_THAT([&] { client.GetPlannedMetadata(); }, testing::ThrowsMessage<std::runtime_error>(testing::Eq(message)));
+  }
 }
 
 TEST(RedisClient, SendPipeline) {

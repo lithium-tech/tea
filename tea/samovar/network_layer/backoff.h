@@ -22,7 +22,7 @@ struct IBackoff {
 
 class NoBackoff : public IBackoff {
  public:
-  explicit NoBackoff(unsigned int limit_retries);
+  explicit NoBackoff(unsigned int limit_retries, const CancelToken* cancel_token = nullptr);
 
   [[nodiscard]] Result Wait() override;
 
@@ -30,6 +30,7 @@ class NoBackoff : public IBackoff {
 
  private:
   unsigned int limit_retries_;
+  const CancelToken* cancel_token_;
 
   unsigned int num_iterations_ = 0;
 };
