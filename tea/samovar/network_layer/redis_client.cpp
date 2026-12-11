@@ -17,8 +17,8 @@ namespace tea::samovar {
 
 namespace {
 
-std::runtime_error CellReadError(const std::string& cell_name, const std::string& reason) {
-  return std::runtime_error("Can not get cell " + cell_name + ": " + reason);
+[[noreturn]] void ThrowCellReadError(const std::string& cell_name, const std::string& reason) {
+  throw std::runtime_error("Can not get cell " + cell_name + ": " + reason);
 }
 
 timeval ConvertTimeout(std::chrono::milliseconds timeout) {
@@ -244,7 +244,7 @@ std::optional<std::string> SamovarRedisClient::GetCell(const std::string& cell_n
     return std::nullopt;
   }
   if (reply->type != REDIS_REPLY_STRING) {
-    throw CellReadError(cell_name, "invalid response");
+    ThrowCellReadError(cell_name, "invalid response");
   }
   return std::string(reply->str, reply->len);
 }
@@ -302,7 +302,7 @@ std::optional<std::string> SamovarRedisClient::GetCellWithTimeout(const std::str
   auto* entry = element_at(element_at(element_at(reply.get(), 0), 1), 0);
   auto* value = element_at(element_at(entry, 1), 1);
   if (!value || value->type != REDIS_REPLY_STRING) {
-    throw CellReadError(cell_name, "invalid response");
+    ThrowCellReadError(cell_name, "invalid response");
   }
   return std::string(value->str, value->len);
 }
@@ -446,10 +446,10 @@ int SamovarRedisClient::RegisterSegment(const std::string& query_scans_count_key
 void SamovarRedisClient::CheckCellReadReply(const std::string& cell_name,
                                             const std::shared_ptr<redisReply>& reply) const {
   if (ErrorOnMessage(reply)) {
-    throw CellReadError(cell_name, underground_client_->GetErrorMessage());
+    ThrowCellReadError(cell_name, underground_client_->GetErrorMessage());
   }
   if (reply->type == REDIS_REPLY_ERROR) {
-    throw CellReadError(cell_name, std::string(reply->str, reply->len));
+    ThrowCellReadError(cell_name, std::string(reply->str, reply->len));
   }
 }
 
