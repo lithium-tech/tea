@@ -1,3 +1,5 @@
+#include <sys/socket.h>
+
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -290,6 +292,72 @@ TEST(RedisClient, QueryTotalBytesReadLimitExceeded) {
   }
 
   KillRedis();
+}
+
+class RedisXReadTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    StartRedis();
+    FlushServer();
+  }
+
+  void TearDown() override { KillRedis(); }
+
+  const std::vector<Endpoint> endpoints_{{.host = "127.0.0.1", .port = kDefaultPort}};
+};
+
+TEST_F(RedisXReadTest, ReadsPublishedMetadata) {
+  using namespace std::chrono_literals;
+  SamovarRedisClient writer(endpoints_, 1s, 1s);
+  SamovarRedisClient reader(endpoints_, 1s, 1s);
+  const auto key = std::string(metadata_prefix) + GetQueueName();
+  samovar::ScanMetadata metadata;
+  metadata.mutable_file_list()->add_filenames("s3://bucket/part.parquet");
+  const auto payload = metadata.SerializeAsString();
+
+  writer.SetStreamCell(key, payload, 60s);
+
+  EXPECT_EQ(reader.GetCellWithTimeout(key, 1s), payload);
+}
+
+TEST_F(RedisXReadTest, ReturnsNulloptAfterBlockTimeout) {
+  using namespace std::chrono_literals;
+  SamovarRedisClient reader(endpoints_, 500ms, 1s);
+  constexpr auto block_timeout = 750ms;
+
+  const auto started = std::chrono::steady_clock::now();
+  EXPECT_EQ(reader.GetCellWithTimeout("missing_metadata", block_timeout), std::nullopt);
+  EXPECT_GE(std::chrono::steady_clock::now() - started, block_timeout);
+}
+
+TEST_F(RedisXReadTest, RestoresSocketTimeoutAfterXRead) {
+  using namespace std::chrono_literals;
+  class InspectableRedisClient : public RedisClient {
+   public:
+    using RedisClient::RedisClient;
+
+    std::chrono::microseconds GetSocketTimeout(int option) const {
+      timeval timeout{};
+      socklen_t size = sizeof(timeout);
+      EXPECT_EQ(getsockopt(redis_context_->fd, SOL_SOCKET, option, &timeout, &size), 0);
+      return std::chrono::seconds(timeout.tv_sec) + std::chrono::microseconds(timeout.tv_usec);
+    }
+  };
+
+  InspectableRedisClient client(endpoints_, 500ms, 1s);
+  const auto read_timeout = client.GetSocketTimeout(SO_RCVTIMEO);
+  const auto write_timeout = client.GetSocketTimeout(SO_SNDTIMEO);
+  constexpr auto block_timeout = 750ms;
+
+  auto reply = client
+                   .SendBlockingRequest(
+                       {"XREAD", "BLOCK", std::to_string(block_timeout.count()), "STREAMS", "missing_metadata", "0-0"},
+                       block_timeout)
+                   .Get();
+  ASSERT_TRUE(reply);
+  EXPECT_EQ(reply->type, REDIS_REPLY_NIL);
+  EXPECT_EQ(client.GetSocketTimeout(SO_RCVTIMEO), read_timeout);
+  EXPECT_EQ(client.GetSocketTimeout(SO_SNDTIMEO), write_timeout);
 }
 
 TEST(RedisClient, SendPipeline) {
