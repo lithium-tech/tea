@@ -164,7 +164,7 @@ const samovar::ScanMetadata& SingleQueueClient::GetPlannedMetadata() {
   if (!result_metadata.file_list().compressed_representation().empty()) {
     auto* file_list = result_metadata.mutable_file_list();
     auto data = file_list->compressed_representation();
-    compression::CompressorFactory().GetCompressor(file_list->compression_codec())->Decompress(data);
+    compressor->Decompress(data);
     if (!file_list->ParseFromString(data)) {
       throw std::runtime_error("Can not parse Samovar file list " + GetMetadataCell());
     }
@@ -180,12 +180,10 @@ void SingleQueueClient::FillCommonInfo(samovar::ScanMetadata&& scan_metadata, sa
   auto metadata_to_send = ClearDataEntries(scan_metadata);
   if (file_list_to_send.filenames_size() > 0) {
     auto* file_list = metadata_to_send.mutable_file_list();
-    const auto codec = compressor->GetName();
-    if (codec != compression::kIdentityCompressorName) {
+    if (compressor->GetName() != compression::kIdentityCompressorName) {
       auto data = file_list_to_send.SerializeAsString();
       compressor->Compress(data);
       file_list->set_compressed_representation(std::move(data));
-      file_list->set_compression_codec(codec);
     }
     if (file_list->compressed_representation().empty() ||
         file_list->ByteSizeLong() >= file_list_to_send.ByteSizeLong()) {

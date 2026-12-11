@@ -742,7 +742,6 @@ TEST_P(ScanMetadataEmbeddedFileListTest, EmbeddedFileList) {
         EXPECT_TRUE(file_list.compressed_representation().empty());
       } else {
         EXPECT_EQ(file_list.filenames_size(), 0);
-        EXPECT_EQ(file_list.compression_codec(), compressor_name);
         EXPECT_FALSE(file_list.compressed_representation().empty());
       }
     } else {
@@ -751,9 +750,9 @@ TEST_P(ScanMetadataEmbeddedFileListTest, EmbeddedFileList) {
   }
 
   {
-    auto follower = SingleQueueClient(redis_client, batcher, std::chrono::seconds(std::numeric_limits<int32_t>::max()),
-                                      queue_name, "", 2, std::string(compression::kIdentityCompressorName),
-                                      SamovarRole::kFollower, 0, backoff, backoff, false, 1, "", 0);
+    auto follower =
+        SingleQueueClient(redis_client, batcher, std::chrono::seconds(std::numeric_limits<int32_t>::max()), queue_name,
+                          "", 2, compressor_name, SamovarRole::kFollower, 0, backoff, backoff, false, 1, "", 0);
 
     const auto& meta = follower.GetPlannedMetadata();
     EXPECT_TRUE(meta.has_file_list());

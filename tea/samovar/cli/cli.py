@@ -65,7 +65,7 @@ def get_queue_len(queue : str, host : str, port :str) -> int:
     client = redis.Redis(host=host, port=port, decode_responses=True)
     return client.llen(queue)
     
-def decode_meta(cell : str, host : str, port :str):
+def decode_meta(cell : str, host : str, port :str, compressor_name=None):
     if classify_query(cell) != MetaType.META:
         raise ValueError(f"Incorrect meta type {stringify_type(classify_query(cell))}")
 
@@ -77,13 +77,13 @@ def decode_meta(cell : str, host : str, port :str):
     if new_scan_metadata.file_list.compressed_representation:
         file_list = new_scan_metadata.file_list
         data = file_list.compressed_representation
-        if file_list.compression_codec == "lz4":
+        if compressor_name == "lz4":
             data = decompress_arrow_lz4(data)
-        elif file_list.compression_codec == "snappy":
+        elif compressor_name == "snappy":
             import snappy
             data = snappy.decompress(data[8:])
         else:
-            raise ValueError(f"Unknown FileList codec: {file_list.compression_codec}")
+            raise ValueError("Set --compressor-name to the configured Samovar compressor to decode FileList")
         file_list.ParseFromString(data)
     print(new_scan_metadata)
     if new_scan_metadata.HasField("file_list"):
@@ -153,6 +153,8 @@ if __name__ == "__main__":
     parser_meta = subparsers.add_parser("decode_meta", help="Parse queue metadata.")
     parser_meta.add_argument("--cell_id", type=str, default="", help="pattern to select keys.")
 
+    parser_meta.add_argument("--compressor-name", choices=("lz4", "snappy"), help="Samovar compressor_name.")
+
     parser_meta = subparsers.add_parser("decode_queue", help="Parse items in queue.")
     parser_meta.add_argument("--cell_id", type=str, default="", help="pattern to select keys.")
 
@@ -194,7 +196,7 @@ if __name__ == "__main__":
         print(f"len queue: {get_queue_len(args.queue_id)}")
 
     if args.mode == "decode_meta":
-        decode_meta(args.cell_id, args.host, args.port)
+        decode_meta(args.cell_id, args.host, args.port, args.compressor_name)
 
     if args.mode == "decode_queue":
         decode_queue(args.cell_id, args.host, args.port)

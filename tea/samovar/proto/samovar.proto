@@ -72,5 +72,4 @@ message AnnotatedDataEntry {
 message FileList {
   repeated string filenames = 1;
   bytes compressed_representation = 2;
-  string compression_codec = 3;
 }
