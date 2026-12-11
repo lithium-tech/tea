@@ -152,10 +152,17 @@ struct BackoffInfo {
   bool operator==(const BackoffInfo&) const = default;
 };
 
+struct MetadataBackoffInfo : BackoffInfo {
+  bool use_xread_for_scan_metadata = true;
+  std::chrono::milliseconds xread_timeout = std::chrono::seconds(5);
+
+  bool operator==(const MetadataBackoffInfo&) const = default;
+};
+
 struct SamovarConfig {
   bool turn_on_samovar = false;
 
-  BackoffInfo metadata_backoff;
+  MetadataBackoffInfo metadata_backoff;
   BackoffInfo sync_backoff;
 
   SplitType split_type = SplitType::kOffsets;

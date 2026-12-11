@@ -1,5 +1,6 @@
 #include "tea/samovar/single_queue_client.h"
 
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -55,7 +56,7 @@ SingleQueueClient::SingleQueueClient(std::shared_ptr<ISamovarClient> client, std
                                      uint64_t max_query_segment_scans, std::shared_ptr<IBackoff> sync_backoff,
                                      std::shared_ptr<IBackoff> metadata_backoff, bool need_sync_on_init,
                                      uint32_t queue_push_batch_size, const std::string& query_total_bytes_read_key,
-                                     uint64_t max_total_s3_bytes_read)
+                                     uint64_t max_total_s3_bytes_read, MetadataWaitOptions metadata_wait)
     : client_(client),
       batcher_(batcher),
       ttl_seconds_(ttl_seconds),
@@ -65,6 +66,7 @@ SingleQueueClient::SingleQueueClient(std::shared_ptr<ISamovarClient> client, std
       metadata_backoff_(metadata_backoff),
       need_sync_on_init_(need_sync_on_init),
       sync_backoff_(sync_backoff),
+      metadata_wait_(metadata_wait),
       segment_count_(segment_count),
       queue_push_batch_size_(queue_push_batch_size),
       query_total_bytes_read_key_(query_total_bytes_read_key),
@@ -157,8 +159,7 @@ const samovar::ScanMetadata& SingleQueueClient::GetPlannedMetadata() {
   }
 
   samovar::ScanMetadata result_metadata;
-  auto response = DoWithRetries<std::string>([&]() { return client_->GetCell(GetMetadataCell()); }, metadata_backoff_,
-                                             "wait_meta_from_coordinator");
+  auto response = WaitForMetadata();
   result_metadata.ParseFromString(response);
 
   if (!result_metadata.file_list().compressed_representation().empty()) {
@@ -172,6 +173,33 @@ const samovar::ScanMetadata& SingleQueueClient::GetPlannedMetadata() {
 
   cached_result_metadata = std::move(result_metadata);
   return cached_result_metadata.value();
+}
+
+std::string SingleQueueClient::WaitForMetadata() {
+  constexpr auto kWaitMessage = "wait_meta_from_coordinator";
+  const auto cell_name = GetMetadataCell();
+  if (!metadata_wait_.use_xread_for_scan_metadata) {
+    return DoWithRetries<std::string>([&]() { return client_->GetCell(cell_name); }, metadata_backoff_, kWaitMessage);
+  }
+
+  const CancelToken* cancel_token = metadata_wait_.stream_cancel_token;
+  const unsigned int max_reads = std::max(1u, metadata_wait_.stream_max_reads);
+  const auto is_cancelled = [&] { return cancel_token && cancel_token->IsCancelled(); };
+  for (unsigned int attempt = 0; attempt < max_reads && !is_cancelled(); ++attempt) {
+    if (auto metadata = client_->GetCellWithTimeout(cell_name, metadata_wait_.stream_timeout);
+        metadata && !is_cancelled()) {
+      return std::move(*metadata);
+    }
+  }
+  throw MakeRetryError(kWaitMessage, is_cancelled() ? IBackoff::Result::kQueryCancelled : IBackoff::Result::kStop);
+}
+
+void SingleQueueClient::SetMetadata(const std::string& value) {
+  if (metadata_wait_.use_xread_for_scan_metadata) {
+    client_->SetStreamCell(GetMetadataCell(), value, ttl_seconds_);
+  } else {
+    client_->SetCell(GetMetadataCell(), value, ttl_seconds_);
+  }
 }
 
 const samovar::FileList& SingleQueueClient::GetFileList() { return GetPlannedMetadata().file_list(); }
@@ -192,7 +220,7 @@ void SingleQueueClient::FillCommonInfo(samovar::ScanMetadata&& scan_metadata, sa
 
   auto serialized_metadata = metadata_to_send.SerializeAsString();
 
-  client_->SetCell(GetMetadataCell(), serialized_metadata, ttl_seconds_);
+  SetMetadata(serialized_metadata);
   TEA_LOG("Set serialized data at cell " + GetMetadataCell() + " with data size " +
           std::to_string(serialized_metadata.size()) + " and file list size " +
           std::to_string(file_list_to_send.ByteSizeLong()) + " bytes (" +
@@ -286,7 +314,7 @@ void SingleQueueClient::ClearCells() {
       samovar::ScanMetadata new_metadata;
       new_metadata.set_scan_already_finished(true);
 
-      client_->SetCell(GetMetadataCell(), new_metadata.SerializeAsString(), ttl_seconds_);
+      SetMetadata(new_metadata.SerializeAsString());
     } else {
       cells_to_delete.push_back(cell);
     }

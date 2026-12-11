@@ -1,3 +1,5 @@
+#include <sys/socket.h>
+
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -9,6 +11,7 @@
 #include <string>
 #include <thread>
 
+#include "gmock/gmock-matchers.h"
 #include "gtest/gtest.h"
 
 #include "tea/common/config.h"
@@ -290,6 +293,130 @@ TEST(RedisClient, QueryTotalBytesReadLimitExceeded) {
   }
 
   KillRedis();
+}
+
+class RedisXReadTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    StartRedis();
+    FlushServer();
+  }
+
+  void TearDown() override { KillRedis(); }
+
+  const std::vector<Endpoint> endpoints_{{.host = "127.0.0.1", .port = kDefaultPort}};
+};
+
+TEST_F(RedisXReadTest, ReadsPublishedMetadata) {
+  using namespace std::chrono_literals;
+  SamovarRedisClient writer(endpoints_, 1s, 1s);
+  SamovarRedisClient reader(endpoints_, 1s, 1s);
+  const auto key = std::string(metadata_prefix) + GetQueueName();
+  samovar::ScanMetadata metadata;
+  metadata.mutable_file_list()->add_filenames("s3://bucket/part.parquet");
+  const auto payload = metadata.SerializeAsString();
+
+  writer.SetStreamCell(key, payload, 60s);
+
+  EXPECT_EQ(reader.GetCellWithTimeout(key, 1s), payload);
+}
+
+TEST_F(RedisXReadTest, ReturnsNulloptAfterBlockTimeout) {
+  using namespace std::chrono_literals;
+  SamovarRedisClient reader(endpoints_, 500ms, 1s);
+  constexpr auto block_timeout = 750ms;
+
+  const auto started = std::chrono::steady_clock::now();
+  EXPECT_EQ(reader.GetCellWithTimeout("missing_metadata", block_timeout), std::nullopt);
+  EXPECT_GE(std::chrono::steady_clock::now() - started, block_timeout);
+}
+
+TEST_F(RedisXReadTest, RestoresSocketTimeoutAfterXRead) {
+  using namespace std::chrono_literals;
+  class InspectableRedisClient : public RedisClient {
+   public:
+    using RedisClient::RedisClient;
+
+    std::chrono::microseconds GetSocketTimeout(int option) const {
+      timeval timeout{};
+      socklen_t size = sizeof(timeout);
+      EXPECT_EQ(getsockopt(redis_context_->fd, SOL_SOCKET, option, &timeout, &size), 0);
+      return std::chrono::seconds(timeout.tv_sec) + std::chrono::microseconds(timeout.tv_usec);
+    }
+  };
+
+  InspectableRedisClient client(endpoints_, 500ms, 1s);
+  const auto read_timeout = client.GetSocketTimeout(SO_RCVTIMEO);
+  const auto write_timeout = client.GetSocketTimeout(SO_SNDTIMEO);
+  constexpr auto block_timeout = 750ms;
+
+  auto reply = client
+                   .SendBlockingRequest(
+                       {"XREAD", "BLOCK", std::to_string(block_timeout.count()), "STREAMS", "missing_metadata", "0-0"},
+                       block_timeout)
+                   .Get();
+  ASSERT_TRUE(reply);
+  EXPECT_EQ(reply->type, REDIS_REPLY_NIL);
+  EXPECT_EQ(client.GetSocketTimeout(SO_RCVTIMEO), read_timeout);
+  EXPECT_EQ(client.GetSocketTimeout(SO_SNDTIMEO), write_timeout);
+}
+
+TEST_F(RedisXReadTest, SocketTimeoutMatchesGet) {
+  using namespace std::chrono_literals;
+  SamovarRedisClient get_client(endpoints_, 200ms, 1s);
+  SamovarRedisClient xread_client(endpoints_, 200ms, 1s);
+  RedisClient control(endpoints_, 1s, 1s);
+  const std::string key = std::string(metadata_prefix) + GetQueueName();
+  auto pause_reply = control.SendRequest({"CLIENT", "PAUSE", "5000"}).Get();
+  ASSERT_TRUE(pause_reply);
+  ASSERT_EQ(pause_reply->type, REDIS_REPLY_STATUS);
+
+  std::string get_error;
+  try {
+    get_client.GetCell(key);
+    FAIL() << "GET must time out while Redis pauses commands";
+  } catch (const std::runtime_error& error) {
+    get_error = error.what();
+  }
+  ASSERT_THAT(get_error, testing::StartsWith("Can not get cell " + key + ": "));
+  EXPECT_THAT([&] { xread_client.GetCellWithTimeout(key, 100ms); },
+              testing::ThrowsMessage<std::runtime_error>(testing::Eq(get_error)));
+}
+
+TEST_F(RedisXReadTest, WrongTypeMatchesGet) {
+  using namespace std::chrono_literals;
+  SamovarRedisClient client(endpoints_, 1s, 1s);
+  const std::string key = std::string(metadata_prefix) + GetQueueName();
+  const std::string message =
+      "Can not get cell " + key + ": WRONGTYPE Operation against a key holding the wrong kind of value";
+
+  client.SetStreamCell(key, "metadata", 60s);
+  EXPECT_THAT([&] { client.GetCell(key); }, testing::ThrowsMessage<std::runtime_error>(testing::Eq(message)));
+  client.SetCell(key, "metadata", 60s);
+  EXPECT_THAT([&] { client.GetCellWithTimeout(key, 500ms); },
+              testing::ThrowsMessage<std::runtime_error>(testing::Eq(message)));
+}
+
+TEST_F(RedisXReadTest, RetryExhaustionMatchesGet) {
+  using namespace std::chrono_literals;
+  auto redis_client = std::make_shared<SamovarRedisClient>(endpoints_, 1s, 1s);
+  auto batcher = std::make_shared<Batcher>(redis_client, std::make_shared<ConstantBatchSizeScheduler>(1));
+  const CancelToken cancel_token;
+  const std::string message = "Samovar: wait_meta_from_coordinator (query cancelled)";
+  const auto queue = GetQueueName();
+
+  for (const bool use_xread : {false, true}) {
+    SCOPED_TRACE(use_xread);
+    auto backoff = std::make_shared<NoBackoff>(2);
+    SingleQueueClient client(redis_client, batcher, 60s, queue, "", 1,
+                             std::string(compression::kIdentityCompressorName), SamovarRole::kCoordinator, 0, backoff,
+                             backoff, false, 1, "", 0,
+                             {.use_xread_for_scan_metadata = use_xread,
+                              .stream_cancel_token = &cancel_token,
+                              .stream_max_reads = 2,
+                              .stream_timeout = 100ms});
+    EXPECT_THAT([&] { client.GetPlannedMetadata(); }, testing::ThrowsMessage<std::runtime_error>(testing::Eq(message)));
+  }
 }
 
 TEST(RedisClient, SendPipeline) {

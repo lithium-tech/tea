@@ -10,11 +10,16 @@
 #include "tea/common/config.h"
 #include "tea/observability/tea_log.h"
 #include "tea/samovar/network_layer/samovar_client.h"
+#include "tea/util/defer.h"
 #include "tea/util/measure.h"
 
 namespace tea::samovar {
 
 namespace {
+
+[[noreturn]] void ThrowCellReadError(const std::string& cell_name, const std::string& reason) {
+  throw std::runtime_error("Can not get cell " + cell_name + ": " + reason);
+}
 
 timeval ConvertTimeout(std::chrono::milliseconds timeout) {
   int num_seconds = timeout.count() / 1000;
@@ -74,6 +79,25 @@ RedisReply RedisClient::SendRequest(const std::vector<std::string>& argv) {
     ++error_count_;
   }
   return rsp;
+}
+
+RedisReply RedisClient::SendBlockingRequest(const std::vector<std::string>& argv,
+                                            std::chrono::milliseconds wait_timeout) {
+  if (request_timeout_ == std::chrono::milliseconds::zero()) {
+    return SendRequest(argv);
+  }
+  // Add the configured network timeout to give Redis time to reply after BLOCK expires.
+  const auto timeout = wait_timeout + request_timeout_;
+  Defer restore_timeout([&] {
+    if (redisSetTimeout(redis_context_.get(), ConvertTimeout(request_timeout_)) != REDIS_OK) {
+      ++error_count_;
+    }
+  });
+  if (redisSetTimeout(redis_context_.get(), ConvertTimeout(timeout)) != REDIS_OK) {
+    ++error_count_;
+    return {};
+  }
+  return SendRequest(argv);
 }
 
 std::vector<RedisReply> RedisClient::SendPipeline(const std::vector<std::vector<std::string>>& pipeline_argv) {
@@ -215,15 +239,82 @@ void SamovarRedisClient::SetCell(const std::string& cell_name, const std::string
 }
 
 std::optional<std::string> SamovarRedisClient::GetCell(const std::string& cell_name) {
-  auto reply = underground_client_->SendRequest({"GET", cell_name});
-  auto reply_repr = reply.Get();
-  if (ErrorOnMessage(reply_repr)) {
-    throw std::runtime_error("Can not get cell " + cell_name + ": " + underground_client_->GetErrorMessage());
-  }
-  if (reply_repr->type == REDIS_REPLY_NIL) {
+  auto reply = underground_client_->SendRequest({"GET", cell_name}).Get();
+  CheckCellReadReply(cell_name, reply);
+  if (reply->type == REDIS_REPLY_NIL) {
     return std::nullopt;
   }
-  return std::string(reply_repr->str, reply_repr->len);
+  if (reply->type != REDIS_REPLY_STRING) {
+    ThrowCellReadError(cell_name, "invalid response");
+  }
+  return std::string(reply->str, reply->len);
+}
+
+void SamovarRedisClient::SetStreamCell(const std::string& cell_name, const std::string& message,
+                                       std::chrono::seconds ttl) {
+  // Publish metadata and set the stream TTL in one transaction.
+  // Without a transaction, a disconnect between XADD and EXPIRE could leave
+  // a new stream without a TTL, so it could remain in Redis indefinitely.
+  const auto replies = underground_client_->SendPipeline({{"MULTI"},
+                                                          {"XADD", cell_name, "MAXLEN", "=", "1", "*", "data", message},
+                                                          {"EXPIRE", cell_name, std::to_string(ttl.count())},
+                                                          {"EXEC"}});
+  const auto check_error = [&](const redisReply& reply) {
+    if (reply.type == REDIS_REPLY_ERROR) {
+      throw std::runtime_error("Can not publish metadata stream " + cell_name + ": " +
+                               std::string(reply.str, reply.len));
+    }
+  };
+  for (const auto& reply : replies) {
+    const auto response = reply.Get();
+    if (ErrorOnMessage(response)) {
+      throw std::runtime_error("Can not publish metadata stream " + cell_name + ": " +
+                               underground_client_->GetErrorMessage());
+    }
+    check_error(*response);
+  }
+  const auto& result = *replies.back().Get();
+  if (result.type != REDIS_REPLY_ARRAY || result.elements != 2) {
+    throw std::runtime_error("Can not publish metadata stream " + cell_name);
+  }
+  const auto& added = *result.element[0];
+  const auto& expires = *result.element[1];
+  check_error(added);
+  check_error(expires);
+  if (added.type != REDIS_REPLY_STRING || expires.type != REDIS_REPLY_INTEGER || expires.integer != 1) {
+    throw std::runtime_error("Can not publish metadata stream " + cell_name);
+  }
+}
+
+std::optional<std::string> SamovarRedisClient::GetCellWithTimeout(const std::string& cell_name,
+                                                                  std::chrono::milliseconds timeout) {
+  if (timeout <= std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("XREAD requires a positive timeout");
+  }
+  // Redis assigns the entry ID when the coordinator publishes metadata.
+  // Use 0-0 with COUNT 1 to read the first (and only) available entry.
+  // If the stream is empty, BLOCK waits for the coordinator to publish it.
+  // https://redis.io/docs/latest/develop/data-types/streams/#listening-for-new-items-with-xread
+  auto reply =
+      underground_client_
+          ->SendBlockingRequest(
+              {"XREAD", "COUNT", "1", "BLOCK", std::to_string(timeout.count()), "STREAMS", cell_name, "0-0"}, timeout)
+          .Get();
+  CheckCellReadReply(cell_name, reply);
+  if (reply->type == REDIS_REPLY_NIL) {
+    return std::nullopt;
+  }
+  // The RESP2 reply for our XREAD is [[stream_key, [[entry_id, ["data", payload]]]]].
+  // https://redis.io/docs/latest/commands/xread/#return-information
+  const auto element_at = [](redisReply* array, size_t index) {
+    return array && array->type == REDIS_REPLY_ARRAY && array->elements > index ? array->element[index] : nullptr;
+  };
+  auto* entry = element_at(element_at(element_at(reply.get(), 0), 1), 0);
+  auto* value = element_at(element_at(entry, 1), 1);
+  if (!value || value->type != REDIS_REPLY_STRING) {
+    ThrowCellReadError(cell_name, "invalid response");
+  }
+  return std::string(value->str, value->len);
 }
 
 void SamovarRedisClient::SetNumericCell(const std::string& cell_name, int value, std::chrono::seconds ttl) {
@@ -360,6 +451,16 @@ int SamovarRedisClient::RegisterSegment(const std::string& query_scans_count_key
   }
 
   return scans_count;
+}
+
+void SamovarRedisClient::CheckCellReadReply(const std::string& cell_name,
+                                            const std::shared_ptr<redisReply>& reply) const {
+  if (ErrorOnMessage(reply)) {
+    ThrowCellReadError(cell_name, underground_client_->GetErrorMessage());
+  }
+  if (reply->type == REDIS_REPLY_ERROR) {
+    ThrowCellReadError(cell_name, std::string(reply->str, reply->len));
+  }
 }
 
 bool SamovarRedisClient::ErrorOnMessage(std::shared_ptr<redisReply> reply) const {
