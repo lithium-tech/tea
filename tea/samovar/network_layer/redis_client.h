@@ -38,7 +38,6 @@ class RedisClient {
                        std::chrono::milliseconds connection_timeout);
 
   RedisReply SendRequest(const std::vector<std::string>& argv);
-  RedisReply SendRequestWithTimeout(const std::vector<std::string>& argv, std::chrono::milliseconds timeout);
   std::vector<RedisReply> SendPipeline(const std::vector<std::vector<std::string>>& pipeline_argv);
 
   bool ErrorOnContext() const;

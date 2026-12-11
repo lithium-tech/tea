@@ -10,7 +10,6 @@
 #include "tea/common/config.h"
 #include "tea/observability/tea_log.h"
 #include "tea/samovar/network_layer/samovar_client.h"
-#include "tea/util/defer.h"
 #include "tea/util/measure.h"
 
 namespace tea::samovar {
@@ -75,23 +74,6 @@ RedisReply RedisClient::SendRequest(const std::vector<std::string>& argv) {
     ++error_count_;
   }
   return rsp;
-}
-
-RedisReply RedisClient::SendRequestWithTimeout(const std::vector<std::string>& argv,
-                                               std::chrono::milliseconds timeout) {
-  if (timeout <= request_timeout_) {
-    return SendRequest(argv);
-  }
-  Defer restore_timeout([&] {
-    if (redisSetTimeout(redis_context_.get(), ConvertTimeout(request_timeout_)) != REDIS_OK) {
-      ++error_count_;
-    }
-  });
-  if (redisSetTimeout(redis_context_.get(), ConvertTimeout(timeout)) != REDIS_OK) {
-    ++error_count_;
-    throw std::runtime_error("Can not set Redis request timeout: " + GetErrorMessage());
-  }
-  return SendRequest(argv);
 }
 
 std::vector<RedisReply> RedisClient::SendPipeline(const std::vector<std::vector<std::string>>& pipeline_argv) {
@@ -282,11 +264,10 @@ std::optional<std::string> SamovarRedisClient::GetCellWithTimeout(const std::str
   if (timeout <= std::chrono::milliseconds::zero()) {
     throw std::invalid_argument("XREAD requires a positive timeout");
   }
-  auto reply = underground_client_
-                   ->SendRequestWithTimeout(
-                       {"XREAD", "COUNT", "1", "BLOCK", std::to_string(timeout.count()), "STREAMS", cell_name, "0-0"},
-                       timeout + std::chrono::seconds(1))
-                   .Get();
+  auto reply =
+      underground_client_
+          ->SendRequest({"XREAD", "COUNT", "1", "BLOCK", std::to_string(timeout.count()), "STREAMS", cell_name, "0-0"})
+          .Get();
   if (ErrorOnMessage(reply)) {
     throw std::runtime_error("Can not read XREAD for " + cell_name + ": " + underground_client_->GetErrorMessage());
   }
