@@ -74,6 +74,17 @@ def decode_meta(cell : str, host : str, port :str):
     print(proto_representation)
     new_scan_metadata = samovar_proto.ScanMetadata()
     new_scan_metadata.ParseFromString(proto_representation)
+    if new_scan_metadata.file_list.compressed_representation:
+        file_list = new_scan_metadata.file_list
+        data = file_list.compressed_representation
+        if file_list.compression_codec == "lz4":
+            data = decompress_arrow_lz4(data)
+        elif file_list.compression_codec == "snappy":
+            import snappy
+            data = snappy.decompress(data[8:])
+        else:
+            raise ValueError(f"Unknown FileList codec: {file_list.compression_codec}")
+        file_list.ParseFromString(data)
     print(new_scan_metadata)
     if new_scan_metadata.HasField("file_list"):
         print("Embedded FileList:")
