@@ -82,9 +82,6 @@ RedisReply RedisClient::SendBlockingRequest(const std::vector<std::string>& argv
   if (request_timeout_ == std::chrono::milliseconds::zero()) {
     return SendRequest(argv);
   }
-  if (wait_timeout > std::chrono::milliseconds::max() - request_timeout_) {
-    throw std::invalid_argument("Redis blocking request timeout is too large");
-  }
   const auto timeout = wait_timeout + request_timeout_;
   Defer restore_timeout([&] {
     if (redisSetTimeout(redis_context_.get(), ConvertTimeout(request_timeout_)) != REDIS_OK) {
