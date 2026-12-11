@@ -273,7 +273,6 @@ void SamovarRedisClient::SetStreamCell(const std::string& cell_name, const std::
     }
     check_error(*response);
   }
-  // EXEC returns the XADD and EXPIRE replies in command order.
   const auto& result = *replies.back().Get();
   if (result.type != REDIS_REPLY_ARRAY || result.elements != 2) {
     throw std::runtime_error("Can not publish metadata stream " + cell_name);
