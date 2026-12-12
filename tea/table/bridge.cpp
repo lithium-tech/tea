@@ -12,6 +12,7 @@ extern "C" {
 #include "utils/builtins.h"
 #include "utils/bytea.h"
 #include "utils/date.h"
+#include "utils/memutils.h"
 #include "utils/numeric.h"
 #include "utils/timestamp.h"
 
@@ -47,7 +48,38 @@ auto GetFieldView(const std::shared_ptr<arrow::Array>& field, int64_t row) {
   return static_cast<const T*>(field.get())->GetView(row);
 }
 
+arrow::Type::type BaseArrowTypeId(arrow::Type::type type_id) {
+  switch (type_id) {
+    case arrow::Type::LARGE_STRING:
+      return arrow::Type::STRING;
+    case arrow::Type::LARGE_BINARY:
+      return arrow::Type::BINARY;
+    case arrow::Type::LARGE_LIST:
+      return arrow::Type::LIST;
+    default:
+      return type_id;
+  }
+}
+
+std::string_view GetVarlenView(const std::shared_ptr<arrow::Array>& array, int64_t row) {
+  switch (array->type_id()) {
+    case arrow::Type::STRING:
+      return GetFieldView<arrow::StringArray>(array, row);
+    case arrow::Type::BINARY:
+      return GetFieldView<arrow::BinaryArray>(array, row);
+    case arrow::Type::LARGE_STRING:
+      return GetFieldView<arrow::LargeStringArray>(array, row);
+    case arrow::Type::LARGE_BINARY:
+      return GetFieldView<arrow::LargeBinaryArray>(array, row);
+    default:
+      throw arrow::Status::ExecutionError("Conversion from ", array->type()->ToString(), " is not supported");
+  }
+}
+
 inline Datum StringViewToText(const std::string_view s, CharsetConverter converter) {
+  if (s.size() > MaxAllocSize - VARHDRSZ) {
+    throw arrow::Status::ExecutionError("Text value exceeds the Greenplum size limit");
+  }
   return PointerGetDatum(converter.proc(converter.context, s.data(), s.size()));
 }
 
@@ -93,7 +125,10 @@ Datum CreateDatumArray(const Oid array_oid, const std::shared_ptr<arrow::Array>&
     return {0, 0, false, '\0'};
   };
 
-  const int elems_count = values->length();
+  if (values->length() > static_cast<int64_t>(MaxAllocSize / sizeof(Datum))) {
+    throw arrow::Status::ExecutionError("List contains too many elements for a Greenplum array");
+  }
+  const int elems_count = static_cast<int>(values->length());
   const auto& [elem_oid, elem_size, elem_by_val, elem_align] = get_element_type(array_oid);
 
   if (elem_oid == 0) {
@@ -183,11 +218,15 @@ text* CharsetConverterIconv(void* instance, const char* str, size_t len) {
 Datum GetDatumFromArrow(const Oid gp_type, const std::shared_ptr<arrow::Array>& array, const int64_t row,
                         CharsetConverter converter, bool substitute_unicode) {
   const auto& type = array->type();
+  const auto base_type_id = BaseArrowTypeId(type->id());
   if (gp_type == BYTEAOID) {
-    if (type->id() != arrow::Type::BINARY) {
-      throw arrow::Status::ExecutionError("Internal error in tea: gp_type is bytea, but arrow::Type is not BINARY");
+    if (base_type_id != arrow::Type::BINARY) {
+      throw arrow::Status::ExecutionError("Cannot convert Arrow type ", type->ToString(), " to bytea");
     }
-    const auto f = GetFieldView<arrow::BinaryArray>(array, row);
+    const auto f = GetVarlenView(array, row);
+    if (f.size() > MaxAllocSize - VARHDRSZ) {
+      throw arrow::Status::ExecutionError("Binary value exceeds the Greenplum size limit");
+    }
     bytea* result = (bytea*)palloc(f.size() + VARHDRSZ);
     std::memcpy(VARDATA(result), f.data(), f.size());
     SET_VARSIZE(result, VARHDRSZ + f.size());
@@ -195,12 +234,10 @@ Datum GetDatumFromArrow(const Oid gp_type, const std::shared_ptr<arrow::Array>& 
   }
 
   if (gp_type == JSONOID) {
-    if (type->id() != arrow::Type::STRING && type->id() != arrow::Type::BINARY) {
-      throw arrow::Status::ExecutionError(
-          "Internal error in tea: gp_type is json, but arrow::Type is not BINARY or STRING");
+    if (base_type_id != arrow::Type::STRING && base_type_id != arrow::Type::BINARY) {
+      throw arrow::Status::ExecutionError("Cannot convert Arrow type ", type->ToString(), " to json");
     }
-    auto sv = type->id() == arrow::Type::STRING ? GetFieldView<arrow::StringArray>(array, row)
-                                                : GetFieldView<arrow::BinaryArray>(array, row);
+    const auto sv = GetVarlenView(array, row);
     if (substitute_unicode && NeedToSubstituteAsciiCp1251(sv)) {
       auto substituted_sv = SubstituteAsciiCp1251(std::string(sv));
       return StringViewToText(substituted_sv, converter);
@@ -208,7 +245,7 @@ Datum GetDatumFromArrow(const Oid gp_type, const std::shared_ptr<arrow::Array>& 
     return StringViewToText(sv, converter);
   }
 
-  switch (type->id()) {
+  switch (base_type_id) {
     // Arithmetic types.
     case arrow::Type::BOOL:
       return BoolGetDatum(GetFieldView<arrow::BooleanArray>(array, row));
@@ -242,9 +279,8 @@ Datum GetDatumFromArrow(const Oid gp_type, const std::shared_ptr<arrow::Array>& 
 
     // Text types.
     case arrow::Type::STRING:
-      return StringViewToText(GetFieldView<arrow::StringArray>(array, row), converter);
     case arrow::Type::BINARY:
-      return StringViewToText(GetFieldView<arrow::BinaryArray>(array, row), converter);
+      return StringViewToText(GetVarlenView(array, row), converter);
 
     // UUID type.
     case arrow::Type::FIXED_SIZE_BINARY: {
@@ -278,16 +314,14 @@ Datum GetDatumFromArrow(const Oid gp_type, const std::shared_ptr<arrow::Array>& 
 
     // List type.
     case arrow::Type::LIST: {
-      const auto& list = static_cast<const arrow::ListArray*>(array.get())->value_slice(row);
-
+      std::shared_ptr<arrow::Array> list;
+      if (type->id() == arrow::Type::LARGE_LIST) {
+        list = static_cast<const arrow::LargeListArray*>(array.get())->value_slice(row);
+      } else {
+        list = static_cast<const arrow::ListArray*>(array.get())->value_slice(row);
+      }
       return CreateDatumArray(gp_type, list, converter, substitute_unicode);
     }
-
-    // Large text types.
-    case arrow::Type::LARGE_STRING:
-      return StringViewToText(GetFieldView<arrow::LargeStringArray>(array, row), converter);
-    case arrow::Type::LARGE_BINARY:
-      return StringViewToText(GetFieldView<arrow::LargeBinaryArray>(array, row), converter);
 
     default:
       throw arrow::Status::ExecutionError("Conversion from ", type->ToString(), " is not supported");
@@ -295,9 +329,11 @@ Datum GetDatumFromArrow(const Oid gp_type, const std::shared_ptr<arrow::Array>& 
 }
 
 bool MatchArrowColumn(const std::shared_ptr<arrow::DataType>& type, const Oid gp_type, const int gp_type_mode) {
-#define MATCH_TYPE_IF(gtype, ptype, pred)                      \
-  if (gp_type == (gtype) && type->id() == (ptype) && (pred)) { \
-    return true;                                               \
+  const auto base_type_id = BaseArrowTypeId(type->id());
+
+#define MATCH_TYPE_IF(gtype, ptype, pred)                        \
+  if (gp_type == (gtype) && base_type_id == (ptype) && (pred)) { \
+    return true;                                                 \
   }
 
   const auto is_decimal_compatible = [gp_type_mode](auto ltype) {
@@ -322,7 +358,7 @@ bool MatchArrowColumn(const std::shared_ptr<arrow::DataType>& type, const Oid gp
   };
 
   const auto is_list_type_of = [gp_type_mode](auto ltype, auto oid) {
-    const auto list_type = std::static_pointer_cast<const arrow::ListType>(ltype);
+    const auto list_type = std::static_pointer_cast<const arrow::BaseListType>(ltype);
     return MatchArrowColumn(list_type->value_type(), oid, gp_type_mode);
   };
 
