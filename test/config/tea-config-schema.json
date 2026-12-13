@@ -81,6 +81,8 @@
             "type": "object",
             "properties": {
                 "use_samovar": { "type": "boolean" },
+                "use_xread_for_scan_metadata": { "type": "boolean", "default": true },
+                "xread_timeout_ms": { "type": "integer", "minimum": 1, "default": 5000 },
                 "backoff_type": { "type": "string", "enum": ["exp", "linear", "none"] },
                 "exponentail_backoff_sleep_coef": { "type": "number", "minimum": 0 },
                 "exponentail_backoff_limit": { "type": "integer", "minimum": 0 },

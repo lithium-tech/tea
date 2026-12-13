@@ -78,8 +78,7 @@ TEST_F(SamovarTest, CheckQueues) {
 
   auto client = std::make_shared<samovar::SamovarRedisClient>(
       std::vector<Endpoint>{Endpoint{.host = "0.0.0.0", .port = samovar::kDefaultPort}},
-      std::make_shared<samovar::NoBackoff>(5, nullptr), std::chrono::milliseconds(5000),
-      std::chrono::milliseconds(5000));
+      std::chrono::milliseconds(5000), std::chrono::milliseconds(5000));
   client->Clear();
 
   OptionalVector<int32_t> values;

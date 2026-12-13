@@ -456,6 +456,9 @@ arrow::Status ReadValues(Source* src, Config* config, std::string_view section_p
   GetBackoffInfo(src, &config->samovar_config.metadata_backoff, section_prefix, "");
   config->samovar_config.sync_backoff = config->samovar_config.metadata_backoff;
   GetBackoffInfo(src, &config->samovar_config.sync_backoff, section_prefix, "sync_");
+  Get(src, section_prefix, "samovar", "use_xread_for_scan_metadata",
+      &config->samovar_config.metadata_backoff.use_xread_for_scan_metadata);
+  Get(src, section_prefix, "samovar", "xread_timeout_ms", &config->samovar_config.metadata_backoff.xread_timeout);
 
   Get(src, section_prefix, "samovar", "balancer_type", &config->samovar_config.balancer_type);
   Get(src, section_prefix, "samovar", "cluster_id", &config->samovar_config.cluster_id);
