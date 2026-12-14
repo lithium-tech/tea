@@ -83,7 +83,22 @@ ArrayType* construct_array(Datum*, int, Oid, int, bool, char) { return NULL; }
 
 ArrayType* construct_empty_array(Oid) { return NULL; }
 
-ArrayType* construct_md_array(Datum*, bool*, int, int*, int*, Oid, int, bool, char) { return NULL; }
+typedef void (*ConstructMdArrayHook)(const Datum*, const bool*, int, const int*, Oid);
+
+static ConstructMdArrayHook construct_md_array_hook;
+
+void SetConstructMdArrayHook(ConstructMdArrayHook hook);
+
+void SetConstructMdArrayHook(ConstructMdArrayHook hook) { construct_md_array_hook = hook; }
+
+ArrayType* construct_md_array(Datum* elems, bool* nulls, int ndims, int* dims, int*, Oid elem_type, int, bool, char) {
+  if (construct_md_array_hook) {
+    construct_md_array_hook(elems, nulls, ndims, dims, elem_type);
+  }
+  free(elems);
+  free(nulls);
+  return NULL;
+}
 
 Oid FindDefaultConversionProc(int32 for_encoding, int32 to_encoding) { return 0; }
 
